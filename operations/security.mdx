@@ -1,0 +1,287 @@
+---
+title: "Security"
+description: "Security considerations for running BuildKit in production, including mTLS, insecure entitlements, CDI, and AppArmor profiles."
+---
+
+## Rootless mode
+
+By default, `buildkitd` must run as root. To reduce the attack surface, BuildKit supports rootless mode — running the daemon as a non-root user using [RootlessKit](https://github.com/rootless-containers/rootlesskit/).
+
+```bash
+rootlesskit buildkitd
+```
+
+```bash
+buildctl --addr unix:///run/user/$UID/buildkit/buildkitd.sock build ...
+```
+
+See the [rootless mode guide](/deployment/rootless) for full setup instructions, kernel requirements, and distribution-specific notes.
+
+## TCP exposure and mTLS
+
+By default, `buildkitd` listens on a Unix socket at `/run/buildkit/buildkitd.sock`. Exposing it over TCP requires mTLS.
+
+<Warning>
+  Enabling TCP without mTLS is dangerous. Executor containers (the containers
+  that run `RUN` instructions in a Dockerfile) can reach the BuildKit API, so
+  an unauthenticated TCP listener gives build-time code direct access to the
+  daemon.
+</Warning>
+
+### Setting up mTLS
+
+Generate a CA and separate certificate/key pairs for the server and each client, then start `buildkitd` with the TLS flags:
+
+```bash
+buildkitd \
+  --addr tcp://0.0.0.0:1234 \
+  --tlscacert /path/to/ca.pem \
+  --tlscert /path/to/cert.pem \
+  --tlskey /path/to/key.pem
+```
+
+Pass the corresponding client certificate to `buildctl`:
+
+```bash
+buildctl \
+  --addr tcp://example.com:1234 \
+  --tlscacert /path/to/ca.pem \
+  --tlscert /path/to/clientcert.pem \
+  --tlskey /path/to/clientkey.pem \
+  build ...
+```
+
+You can also configure TLS in `buildkitd.toml` under the `[grpc.tls]` section:
+
+```toml
+[grpc]
+  address = ["tcp://0.0.0.0:1234"]
+  [grpc.tls]
+    cert = "/etc/buildkit/tls.crt"
+    key  = "/etc/buildkit/tls.key"
+    ca   = "/etc/buildkit/tlsca.crt"
+```
+
+## Insecure entitlements
+
+Some build operations require capabilities that are disabled by default. These are called insecure entitlements and must be explicitly enabled on the daemon before a build can request them.
+
+<Warning>
+  Granting insecure entitlements weakens the isolation of build containers.
+  Only enable them when the use case explicitly requires it.
+</Warning>
+
+The three available entitlements are:
+
+<AccordionGroup>
+  <Accordion title="network.host">
+    Allows build steps to use the host network stack instead of a sandboxed
+    network. Enable this in `buildkitd.toml`:
+
+    ```toml
+    insecure-entitlements = ["network.host"]
+    ```
+
+    Request it at build time:
+
+    ```bash
+    buildctl build --allow network.host ...
+    ```
+
+    <Note>
+      In rootless mode, network is always set to `network.host` due to kernel
+      namespace limitations.
+    </Note>
+  </Accordion>
+
+  <Accordion title="security.insecure">
+    Allows build steps to run with elevated privileges (similar to
+    `--privileged` in Docker). Enable in `buildkitd.toml`:
+
+    ```toml
+    insecure-entitlements = ["security.insecure"]
+    ```
+
+    Request it at build time:
+
+    ```bash
+    buildctl build --allow security.insecure ...
+    ```
+  </Accordion>
+
+  <Accordion title="device">
+    Allows build steps to access host devices. Intended for use with CDI
+    (Container Device Interface). Enable in `buildkitd.toml`:
+
+    ```toml
+    insecure-entitlements = ["device"]
+    ```
+
+    Request it at build time:
+
+    ```bash
+    buildctl build --allow device ...
+    ```
+  </Accordion>
+</AccordionGroup>
+
+Multiple entitlements can be enabled together:
+
+```toml
+insecure-entitlements = ["network.host", "security.insecure", "device"]
+```
+
+## CDI (Container Device Interface)
+
+[CDI](https://github.com/cncf-tags/container-device-interface/blob/main/SPEC.md) is a standard mechanism for device vendors to describe what is required to expose a device (such as a GPU) to a container, beyond a simple device node path.
+
+CDI support is available since BuildKit 0.20.0. The `device` insecure entitlement must be enabled on the daemon to use it.
+
+### CDI spec file locations
+
+BuildKit scans the following directories for CDI spec files (JSON or YAML) by default:
+
+- `/etc/cdi`
+- `/var/run/cdi`
+- `/etc/buildkit/cdi`
+
+You can override these paths in `buildkitd.toml`:
+
+```toml
+[cdi]
+  specDirs = ["/etc/cdi", "/var/run/cdi", "/etc/buildkit/cdi"]
+```
+
+To disable CDI support entirely:
+
+```toml
+[cdi]
+  disabled = true
+```
+
+### Using a CDI device in a build
+
+Write a CDI spec file and place it in one of the scan directories. The following example injects an environment variable using a fictional `vendor1.com/device`:
+
+```yaml
+cdiVersion: "0.6.0"
+kind: "vendor1.com/device"
+devices:
+  - name: foo
+    containerEdits:
+      env:
+        - FOO=injected
+```
+
+Reference the device in your Dockerfile:
+
+```dockerfile
+FROM busybox
+RUN --device=vendor1.com/device=foo \
+  env | grep FOO
+```
+
+Verify devices visible to the worker:
+
+```bash
+buildctl debug workers -v
+```
+
+The output lists all detected CDI devices under a `Devices:` section.
+
+## AppArmor profiles for build containers
+
+The OCI worker supports constraining build containers with an AppArmor profile. The profile must already be loaded by the host before `buildkitd` starts.
+
+Set the profile name in `buildkitd.toml`:
+
+```toml
+[worker.oci]
+  apparmor-profile = "your-profile-name"
+```
+
+The profile applies to every executor container (every `RUN` step in a Dockerfile).
+
+## Running buildkitd in a container
+
+When running `buildkitd` inside a Docker container, you need additional security options to allow the nested container operations that builds require.
+
+<Tabs>
+  <Tab title="Privileged (rootful)">
+    The simplest approach — pass `--privileged` to Docker:
+
+    ```bash
+    docker run -d --name buildkitd --privileged moby/buildkit:latest
+    ```
+  </Tab>
+
+  <Tab title="Rootless with security-opt">
+    Run the rootless image with explicit security option flags instead of
+    `--privileged`:
+
+    ```bash
+    docker run \
+      --name buildkitd \
+      -d \
+      --security-opt seccomp=unconfined \
+      --security-opt apparmor=unconfined \
+      --security-opt systempaths=unconfined \
+      moby/buildkit:rootless
+    ```
+
+    Each flag serves a distinct purpose:
+
+    - **`seccomp=unconfined`** — allows syscalls such as `unshare` (used by
+      runc) and `mount` (used by snapshotters).
+    - **`apparmor=unconfined`** — allows filesystem mounting. Not needed on
+      hosts that do not use AppArmor.
+    - **`systempaths=unconfined`** — disables the `/proc` masks so each `RUN`
+      step can have its own dedicated `/proc` filesystem. Safe when `buildkitd`
+      runs as non-root.
+  </Tab>
+
+  <Tab title="Daemonless (rootless)">
+    Run the client and an ephemeral daemon together in a single container
+    without `--privileged`:
+
+    ```bash
+    docker run \
+      -it --rm \
+      --security-opt seccomp=unconfined \
+      --security-opt apparmor=unconfined \
+      --security-opt systempaths=unconfined \
+      -v /path/to/dir:/tmp/work \
+      --entrypoint buildctl-daemonless.sh \
+      moby/buildkit:master-rootless \
+        build \
+        --frontend dockerfile.v0 \
+        --local context=/tmp/work \
+        --local dockerfile=/tmp/work
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  Instead of `--security-opt systempaths=unconfined`, you can pass
+  `--oci-worker-no-process-sandbox` to `buildkitd` to skip creating a new PID
+  namespace for each `RUN` step. This is used in the Kubernetes examples
+  because Kubernetes lacks an equivalent to `systempaths=unconfined`. However,
+  it is discouraged because it prevents `buildkitd` from terminating processes
+  that did not exit cleanly, and allows executor containers to send signals to
+  arbitrary processes in the daemon container.
+</Note>
+
+## Executor container isolation
+
+Each `RUN` instruction in a Dockerfile runs in an executor container. By default, each executor container gets:
+
+- Its own PID namespace and `/proc` filesystem (requires `systempaths=unconfined` or equivalent when containerized).
+- Network isolation according to the network mode requested by the build (defaults to a sandboxed network; `network.host` requires the entitlement).
+- Filesystem isolation through the configured snapshotter (`overlayfs`, `fuse-overlayfs`, or `native`).
+
+The `noProcessSandbox` option in `buildkitd.toml` disables PID namespace and `/proc` isolation:
+
+```toml
+[worker.oci]
+  noProcessSandbox = false  # set true only when systempaths=unconfined is unavailable
+```

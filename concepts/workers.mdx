@@ -1,0 +1,209 @@
+---
+title: Workers
+description: Workers are the execution backends that BuildKit uses to run build steps. BuildKit ships with an OCI (runc/crun) worker and a containerd worker.
+---
+
+Workers are the execution backends that run individual build steps. When the BuildKit solver schedules an operation, it dispatches it to the active worker. The worker is responsible for creating containers, managing filesystem snapshots, and executing processes.
+
+BuildKit supports two worker backends out of the box: the OCI worker (backed by runc or crun) and the containerd worker.
+
+## OCI worker (default)
+
+The OCI worker uses `runc` or `crun` to run build containers directly, without requiring a containerd daemon. It is the default backend when `buildkitd` starts.
+
+**Requirements:**
+- [runc](https://github.com/opencontainers/runc) or [crun](https://github.com/containers/crun) installed on the host
+
+```bash
+# Start buildkitd with the OCI worker (default)
+sudo buildkitd
+
+# Explicitly enable the OCI worker
+sudo buildkitd --oci-worker=true
+```
+
+The OCI worker uses Linux namespaces and cgroups to isolate each build container. Snapshots are stored in `/var/lib/buildkit` by default.
+
+<Note>
+  To run `buildkitd` without root privileges using the OCI worker, see the rootless mode documentation at `docs/rootless.md` in the BuildKit repository.
+</Note>
+
+## Containerd worker
+
+The containerd worker delegates container execution to a running containerd daemon. It stores images in the containerd content store and produces results that are immediately accessible via `ctr`.
+
+**Requirements:**
+- [containerd](https://github.com/containerd/containerd) running on the host
+
+```bash
+# Enable the containerd worker and disable the OCI worker
+buildkitd --oci-worker=false --containerd-worker=true
+```
+
+With the containerd worker, build outputs land directly in the containerd image store:
+
+```bash
+buildctl build ... --output type=image,name=docker.io/username/image
+ctr --namespace=buildkit images ls
+```
+
+## Worker selection flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--oci-worker` | `true` | Enable or disable the OCI (runc/crun) worker |
+| `--containerd-worker` | `false` | Enable or disable the containerd worker |
+| `--containerd-worker-addr` | `/run/containerd/containerd.sock` | Address of the containerd socket |
+| `--containerd-worker-namespace` | `buildkit` | containerd namespace to use |
+| `--oci-worker-binary` | `buildkit-runc` or `runc` | Alternate OCI worker binary (e.g. `crun`) |
+
+Both workers can be active simultaneously. The solver selects a worker based on `WorkerConstraints` embedded in the LLB definition.
+
+## Snapshotter types
+
+The snapshotter controls how filesystem layers are stored and mounted. BuildKit supports several snapshotter backends:
+
+| Snapshotter | Description |
+|-------------|-------------|
+| `auto` | Automatically selects `overlayfs` if available, otherwise falls back to `native` |
+| `overlayfs` | Uses Linux overlay filesystems. Fast and copy-on-write. Requires a kernel with OverlayFS support. |
+| `fuse-overlayfs` | Userspace overlay using FUSE. Useful in rootless mode or when kernel OverlayFS is unavailable. |
+| `native` | Copies full layer contents. No kernel requirements but slower and uses more disk space. |
+
+The snapshotter is configured per-worker in `buildkitd.toml`:
+
+```toml
+[worker.oci]
+  snapshotter = "auto" # overlayfs, fuse-overlayfs, native, or auto
+```
+
+## Configuring workers in buildkitd.toml
+
+The full worker configuration is set in `/etc/buildkit/buildkitd.toml` (rootful mode) or `~/.config/buildkit/buildkitd.toml` (rootless mode).
+
+<Tabs>
+  <Tab title="OCI worker">
+    ```toml
+    [worker.oci]
+      enabled = true
+      # Manually specify platforms (auto-detected if unset)
+      platforms = [ "linux/amd64", "linux/arm64" ]
+      # Snapshotter: overlayfs, fuse-overlayfs, native, or auto
+      snapshotter = "auto"
+      # Run without root privileges
+      rootless = false
+      # Whether to run subprocesses in the main PID namespace
+      # (useful for rootless buildkit inside a container)
+      noProcessSandbox = false
+      # Enable or disable garbage collection
+      gc = true
+      # Minimum disk space guaranteed to be retained
+      reservedSpace = "30%"
+      # Maximum disk space allowed before GC reclaims
+      maxUsedSpace = "60%"
+      # Target free space for the garbage collector
+      minFreeSpace = "20GB"
+      # Alternate OCI runtime binary (e.g., "crun")
+      binary = ""
+      # AppArmor profile to constrain build containers
+      apparmor-profile = ""
+      # Maximum parallel build steps
+      max-parallelism = 4
+      # Pool of reusable CNI network namespaces
+      cniPoolSize = 16
+
+      [[worker.oci.gcpolicy]]
+        reservedSpace = "512MB"
+        maxUsedSpace = "1GB"
+        minFreeSpace = "10GB"
+        keepDuration = "48h"
+        filters = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+      [[worker.oci.gcpolicy]]
+        all = true
+        reservedSpace = 1024000000
+    ```
+  </Tab>
+  <Tab title="Containerd worker">
+    ```toml
+    [worker.containerd]
+      address = "/run/containerd/containerd.sock"
+      enabled = true
+      platforms = [ "linux/amd64", "linux/arm64" ]
+      # containerd namespace for build artifacts
+      namespace = "buildkit"
+      # Enable or disable garbage collection
+      gc = true
+      # Minimum disk space guaranteed to be retained
+      reservedSpace = "30%"
+      # Maximum disk space allowed before GC reclaims
+      maxUsedSpace = "60%"
+      # Target free space for the garbage collector
+      minFreeSpace = "20GB"
+      # Maximum parallel build steps
+      max-parallelism = 4
+      # Pool of reusable CNI network namespaces
+      cniPoolSize = 16
+      # Default cgroup parent for all containers
+      defaultCgroupParent = "buildkit"
+
+      # Configure the containerd runtime
+      [worker.containerd.runtime]
+        name = "io.containerd.runc.v2"
+        path = "/path/to/containerd/runc/shim"
+        options = { BinaryName = "runc" }
+
+      [[worker.containerd.gcpolicy]]
+        reservedSpace = 512000000
+        keepDuration = 172800
+        filters = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+      [[worker.containerd.gcpolicy]]
+        all = true
+        reservedSpace = 1024000000
+    ```
+  </Tab>
+</Tabs>
+
+### Changing the containerd namespace
+
+To store build artifacts in a different containerd namespace, change `worker.containerd.namespace` in `buildkitd.toml` and restart the daemon:
+
+```toml
+[worker.containerd]
+  namespace = "my-builds"
+```
+
+Then list images in that namespace:
+
+```bash
+ctr --namespace=my-builds images ls
+```
+
+## Garbage collection
+
+Each worker maintains its own GC policies. Disk usage thresholds and retention policies are configured per-worker using `[[worker.oci.gcpolicy]]` or `[[worker.containerd.gcpolicy]]` sections.
+
+You can inspect and manually prune the cache with `buildctl`:
+
+```bash
+# Show disk usage
+buildctl du -v
+
+# Prune the build cache
+buildctl prune
+```
+
+## Distributable workers
+
+Multiple `buildkitd` instances can serve as a build cluster. `buildctl build` can be pointed at any instance in the pool via `--addr`. For workloads that benefit from cache locality, use client-side consistent hashing to route identical build inputs to the same daemon.
+
+```bash
+# Target a specific daemon by address
+buildctl --addr tcp://buildkitd-0:1234 build ...
+buildctl --addr tcp://buildkitd-1:1234 build ...
+```
+
+For Kubernetes deployments, the `examples/kubernetes` directory in the BuildKit repository includes manifests for `Pod`, `Deployment`, `StatefulSet`, and `Job` topologies, as well as a consistent-hash example at `examples/kubernetes/consistenthash`.
+
+<Tip>
+  BuildKit supports [OpenTelemetry](https://opentelemetry.io/) tracing for the gRPC API and `buildctl` commands. Set the `JAEGER_TRACE` environment variable to send traces to a Jaeger collector.
+</Tip>

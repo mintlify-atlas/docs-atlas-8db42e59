@@ -1,0 +1,120 @@
+---
+title: Multi-platform builds
+description: Build container images for multiple CPU architectures and operating systems in a single buildctl invocation.
+---
+
+BuildKit has built-in support for building multi-platform images. You specify a comma-separated list of [platform specifiers](https://github.com/containerd/containerd/blob/v1.5.7/platforms/platforms.go#L63) using the `--opt platform` flag.
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --opt platform=linux/amd64,linux/arm64 \
+  --output type=image,name=docker.io/username/image,push=true \
+  ...
+```
+
+## QEMU user-mode emulation
+
+When your build needs to execute a binary for an architecture not natively supported by the host, BuildKit runs it using QEMU user-mode emulation. **In most cases, no manual QEMU setup is required** — the official BuildKit release includes `buildkit-qemu-*` binaries that handle this automatically.
+
+### Installing QEMU with tonistiigi/binfmt
+
+If you are using a third-party BuildKit package that lacks the bundled `buildkit-qemu-*` binaries, you may need to register QEMU into `/proc/sys/fs/binfmt_misc` so the kernel can execute foreign binaries. The standard way to do this is with the `tonistiigi/binfmt` image:
+
+```bash
+docker run --privileged --rm tonistiigi/binfmt --install all
+```
+
+<Note>
+  QEMU is registered into `/proc/sys/fs/binfmt_misc` by default on Docker Desktop. You only need the above step on other environments.
+</Note>
+
+See also the [tonistiigi/binfmt documentation](https://github.com/tonistiigi/binfmt/).
+
+## Cross-compilation for performance
+
+Running binaries for a foreign architecture through software emulation is significantly slower than running them natively. QEMU emulation is not recommended for CPU-intensive tasks like compiling binaries.
+
+For better performance, modify your Dockerfile to use cross-compilation with the [predefined platform ARGs](https://docs.docker.com/engine/reference/builder/#automatic-platform-args-in-the-global-scope) that BuildKit provides (`TARGETOS`, `TARGETARCH`, `BUILDOS`, `BUILDARCH`, etc.).
+
+The [xx](https://github.com/tonistiigi/xx) project can help add cross-compilation toolchains to Dockerfiles with minimal changes.
+
+## Multi-platform local output
+
+When exporting to a local directory with `type=local`, BuildKit creates per-platform subfolders by default.
+
+### Example Dockerfile
+
+```dockerfile
+FROM busybox AS build
+ARG TARGETOS
+ARG TARGETARCH
+RUN mkdir /out && echo foo > /out/hello-$TARGETOS-$TARGETARCH
+
+FROM scratch
+COPY --from=build /out /
+```
+
+### Default: per-platform subfolders
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --opt platform=linux/amd64,linux/arm64 \
+  --output type=local,dest=./bin/release
+```
+
+Output:
+
+```
+./bin/
+└── release
+    ├── linux_amd64
+    │   └── hello-linux-amd64
+    └── linux_arm64
+        └── hello-linux-arm64
+```
+
+### Merged: all platforms in one directory
+
+Set `platform-split=false` to merge files from all platforms into the same destination directory:
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --opt platform=linux/amd64,linux/arm64 \
+  --output type=local,dest=./bin/release,platform-split=false
+```
+
+Output:
+
+```
+./bin/
+└── release
+    ├── hello-linux-amd64
+    └── hello-linux-arm64
+```
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="exec user process caused: exec format error">
+    This error typically occurs when using a third-party BuildKit package that lacks the `buildkit-qemu-*` binaries.
+
+    **Solution 1**: Download the official BuildKit binary release from [github.com/moby/buildkit/releases](https://github.com/moby/buildkit/releases) and install the `buildkit-qemu-*` binaries into `$PATH` on the host.
+
+    **Solution 2**: If the error occurs because the container contains binaries for multiple architectures mixed together, register QEMU into `/proc/sys/fs/binfmt_misc`:
+
+    ```bash
+    docker run --privileged --rm tonistiigi/binfmt --install all
+    ```
+  </Accordion>
+
+  <Accordion title="Builds are very slow through emulation">
+    Software emulation via QEMU is much slower than native execution. This is expected behavior for foreign-architecture binaries.
+
+    **Recommendation**: Refactor your Dockerfile to use cross-compilation for CPU-intensive steps (compilation, linking) while keeping simple tasks (package installs, scripts) emulated. Use the predefined platform ARGs (`TARGETOS`, `TARGETARCH`) and tools like [xx](https://github.com/tonistiigi/xx).
+
+    See [Faster multi-platform builds: Dockerfile cross-compilation guide](https://medium.com/@tonistiigi/faster-multi-platform-builds-dockerfile-cross-compilation-guide-part-1-ec087c719eaf) for a detailed walkthrough.
+  </Accordion>
+</AccordionGroup>

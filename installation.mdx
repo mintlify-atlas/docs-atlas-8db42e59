@@ -1,0 +1,374 @@
+---
+title: 'Installation'
+description: 'Install BuildKit on Linux, macOS, or Windows, or run it as a container image.'
+---
+
+BuildKit is composed of two binaries: `buildkitd` (the daemon) and `buildctl` (the client). The latest release binaries for Linux, macOS, and Windows are available on the [GitHub releases page](https://github.com/moby/buildkit/releases).
+
+<Info>
+  The `buildkitd` daemon is available on Linux and Windows. The `buildctl` client is available on Linux, macOS, and Windows. macOS users must run the daemon inside a Linux VM.
+</Info>
+
+## Linux
+
+### Binary installation
+
+<Steps>
+  <Step title="Install dependencies">
+    `buildkitd` requires at least one container runtime on the host:
+
+    - [runc](https://github.com/opencontainers/runc) or [crun](https://github.com/containers/crun) — required for the default OCI worker
+    - [containerd](https://github.com/containerd/containerd) — required if you want to use the containerd worker
+
+    Install `runc` (most distributions package it):
+
+    ```bash
+    sudo apt-get install runc
+    # or
+    sudo dnf install runc
+    ```
+  </Step>
+
+  <Step title="Download the BuildKit archive">
+    Download the latest release archive from [GitHub releases](https://github.com/moby/buildkit/releases) and extract it:
+
+    ```bash
+    # Example for Linux amd64 — check releases page for current version and architecture
+    curl -fsSL https://github.com/moby/buildkit/releases/latest/download/buildkit-v0.0.0.linux-amd64.tar.gz \
+      | sudo tar xz -C /usr/local
+    ```
+
+    This places `buildkitd` and `buildctl` in `/usr/local/bin`.
+  </Step>
+
+  <Step title="Start the daemon">
+    Run `buildkitd` as root. It listens on `/run/buildkit/buildkitd.sock` by default.
+
+    ```bash
+    sudo buildkitd
+    ```
+
+    To use the containerd worker instead of the default OCI (runc) worker:
+
+    ```bash
+    sudo buildkitd --oci-worker=false --containerd-worker=true
+    ```
+
+    To expose the gRPC API on a TCP socket with mTLS:
+
+    ```bash
+    buildkitd \
+      --addr tcp://0.0.0.0:1234 \
+      --tlscacert /path/to/ca.pem \
+      --tlscert /path/to/cert.pem \
+      --tlskey /path/to/key.pem
+    ```
+
+    <Warning>
+      Enabling TCP without mTLS is dangerous because executor containers (Dockerfile `RUN` containers) can call the BuildKit API as well. Always use mTLS when exposing BuildKit over TCP.
+    </Warning>
+  </Step>
+
+  <Step title="Verify the installation">
+    ```bash
+    buildctl debug info
+    ```
+  </Step>
+</Steps>
+
+### Systemd socket activation
+
+On systemd-based systems, you can start `buildkitd` via [systemd socket activation](http://0pointer.de/blog/projects/socket-activation.html) instead of running it directly. Install the BuildKit systemd unit files from the [`examples/systemd`](https://github.com/moby/buildkit/tree/master/examples/systemd) directory, then start the service with:
+
+```bash
+sudo buildkitd --addr fd://
+```
+
+Example unit files are available in the repository at `examples/systemd/`.
+
+### Rootless mode
+
+To run `buildkitd` without root privileges, refer to the [rootless mode documentation](https://github.com/moby/buildkit/blob/master/docs/rootless.md). The `moby/buildkit:rootless` container image also supports rootless operation.
+
+## macOS
+
+The `buildkitd` daemon does not run natively on macOS. You must run it inside a Linux VM. The `buildctl` client binary is available natively.
+
+<Steps>
+  <Step title="Install buildctl via Homebrew">
+    An unofficial [Homebrew formula](https://formulae.brew.sh/formula/buildkit) provides `buildctl` (the client only):
+
+    ```bash
+    brew install buildkit
+    ```
+
+    <Note>
+      The Homebrew formula does not include `buildkitd`. You need to run the daemon separately in a Linux VM.
+    </Note>
+  </Step>
+
+  <Step title="Run buildkitd in a Lima VM">
+    [Lima](https://lima-vm.io) can launch a Linux VM with `buildkitd` pre-configured:
+
+    ```bash
+    brew install lima
+    limactl start template://buildkit
+    export BUILDKIT_HOST="unix://$HOME/.lima/buildkit/sock/buildkitd.sock"
+    ```
+
+    With `BUILDKIT_HOST` set, `buildctl` commands will connect to the daemon running in the Lima VM.
+  </Step>
+
+  <Step title="Verify the connection">
+    ```bash
+    buildctl debug info
+    ```
+  </Step>
+</Steps>
+
+## Windows
+
+Windows containers support is experimental as of BuildKit `v0.13`. Both `buildctl.exe` and `buildkitd.exe` are available.
+
+### Platform requirements
+
+- **Architecture:** `amd64` (arm64 binaries are available but not officially tested)
+- **Supported OS:** Windows Server 2019, Windows Server 2022, Windows 11
+- **Base images:** `ServerCore:ltsc2019`, `ServerCore:ltsc2022`, `NanoServer:ltsc2022`
+- **Dependency:** containerd v1.7.7+
+
+<Warning>
+  All setup steps require running as an administrator in an elevated PowerShell terminal.
+</Warning>
+
+<Steps>
+  <Step title="Enable Windows features">
+    Enable the `Containers` feature (and optionally `Microsoft-Hyper-V`) and restart:
+
+    ```powershell
+    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V, Containers -All
+    ```
+
+    Restart your machine when prompted before continuing.
+  </Step>
+
+  <Step title="Install containerd">
+    Follow the [containerd getting-started guide for Windows](https://github.com/containerd/containerd/blob/main/docs/getting-started.md#installing-containerd-on-windows). BuildKit on Windows currently only supports the containerd worker.
+  </Step>
+
+  <Step title="Set up CNI networking">
+    Configure the CNI plugins for container networking:
+
+    ```powershell
+    $cniPluginVersion = "0.3.1"
+    $cniBinDir = "$env:ProgramFiles\containerd\cni\bin"
+    mkdir $cniBinDir -Force
+    curl.exe -fSLO https://github.com/microsoft/windows-container-networking/releases/download/v$cniPluginVersion/windows-container-networking-cni-amd64-v$cniPluginVersion.zip
+    tar xvf windows-container-networking-cni-amd64-v$cniPluginVersion.zip -C $cniBinDir
+    ```
+
+    Create the NAT network configuration:
+
+    ```powershell
+    $cniVersion = "1.0.0"
+    $cniConfPath = "$env:ProgramFiles\containerd\cni\conf\0-containerd-nat.conf"
+    $networkName = 'nat'
+    $natInfo = Get-HnsNetwork -ErrorAction Ignore | Where-Object { $_.Name -eq $networkName }
+    $gateway = $natInfo.Subnets[0].GatewayAddress
+    $subnet = $natInfo.Subnets[0].AddressPrefix
+
+    $natConfig = @"
+    {
+        "cniVersion": "$cniVersion",
+        "name": "$networkName",
+        "type": "nat",
+        "master": "Ethernet",
+        "ipam": {
+            "subnet": "$subnet",
+            "routes": [{ "gateway": "$gateway" }]
+        },
+        "capabilities": {
+            "portMappings": true,
+            "dns": true
+        }
+    }
+    "@
+    Set-Content -Path $cniConfPath -Value $natConfig
+    ```
+  </Step>
+
+  <Step title="Download and install BuildKit binaries">
+    ```powershell
+    $url = "https://api.github.com/repos/moby/buildkit/releases/latest"
+    $version = (Invoke-RestMethod -Uri $url -UseBasicParsing).tag_name
+    $arch = "amd64" # arm64 binary available too
+    curl.exe -fSLO https://github.com/moby/buildkit/releases/download/$version/buildkit-$version.windows-$arch.tar.gz
+    tar.exe xvf .\buildkit-$version.windows-$arch.tar.gz
+    ```
+
+    Add the binaries to `PATH`:
+
+    ```powershell
+    Copy-Item -Path ".\bin" -Destination "$Env:ProgramFiles\buildkit" -Recurse -Force
+    $Path = [Environment]::GetEnvironmentVariable("PATH", "Machine") + `
+        [IO.Path]::PathSeparator + "$Env:ProgramFiles\buildkit"
+    [Environment]::SetEnvironmentVariable("Path", $Path, "Machine")
+    $Env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + `
+        [System.Environment]::GetEnvironmentVariable("Path","User")
+    ```
+  </Step>
+
+  <Step title="Start buildkitd.exe">
+    Start `containerd` if not already running, then start the daemon:
+
+    ```powershell
+    buildkitd `
+        --containerd-cni-config-path="C:\Program Files\containerd\cni\conf\0-containerd-nat.conf" `
+        --containerd-cni-binary-dir="C:\Program Files\containerd\cni\bin"
+    ```
+
+    To run `buildkitd` as a Windows Service:
+
+    ```powershell
+    buildkitd `
+        --register-service `
+        --service-name buildkitd `
+        --containerd-cni-config-path="C:\Program Files\containerd\cni\conf\0-containerd-nat.conf" `
+        --containerd-cni-binary-dir="C:\Program Files\containerd\cni\bin" `
+        --debug `
+        --log-file="C:\Windows\Temp\buildkitd.log"
+
+    # Make the service depend on containerd
+    sc.exe config buildkitd depend= containerd
+
+    # Start automatically on boot
+    Set-Service -StartupType Automatic buildkitd
+    ```
+  </Step>
+
+  <Step title="Verify the installation">
+    In another elevated terminal:
+
+    ```powershell
+    buildctl debug info
+    ```
+  </Step>
+</Steps>
+
+### Running buildctl from a non-admin terminal
+
+By default, `buildctl` must run from an elevated terminal. To allow non-admin users, pass the `--group` flag to `buildkitd` with the Windows group name(s):
+
+```powershell
+# Create a group and add a user (run as admin)
+net localgroup buildkit-users <username> /add
+
+# Start buildkitd with the group
+buildkitd --group="USERBOX-1\buildkit-users"
+```
+
+Log out and back in after adding users to the group for the change to take effect.
+
+## Building from source
+
+To build BuildKit from source, refer to [`.github/CONTRIBUTING.md`](https://github.com/moby/buildkit/blob/master/.github/CONTRIBUTING.md) in the repository.
+
+## Container images
+
+BuildKit is published as container images on Docker Hub at [`moby/buildkit`](https://hub.docker.com/r/moby/buildkit/tags/):
+
+| Image | Description |
+|---|---|
+| `moby/buildkit:latest` | Built from the latest regular release |
+| `moby/buildkit:rootless` | Same as `latest` but runs as an unprivileged user |
+| `moby/buildkit:master` | Built from the master branch |
+| `moby/buildkit:master-rootless` | Same as `master` but runs as an unprivileged user |
+
+### Docker
+
+Run the daemon as a privileged container and point `buildctl` at it:
+
+```bash
+docker run -d --name buildkitd --privileged moby/buildkit:latest
+export BUILDKIT_HOST=docker-container://buildkitd
+buildctl build --help
+```
+
+### Podman
+
+Use `podman-container://` instead of `docker-container://`:
+
+```bash
+podman run -d --name buildkitd --privileged moby/buildkit:latest
+buildctl --addr=podman-container://buildkitd build \
+    --frontend dockerfile.v0 \
+    --local context=. \
+    --local dockerfile=. \
+    --output type=oci | podman load foo
+```
+
+### Nerdctl
+
+Use `nerdctl-container://` instead of `docker-container://`:
+
+```bash
+nerdctl run -d --name buildkitd --privileged moby/buildkit:latest
+buildctl --addr=nerdctl-container://buildkitd build \
+    --frontend dockerfile.v0 \
+    --local context=. \
+    --local dockerfile=. \
+    --output type=oci | nerdctl load
+```
+
+### Daemonless mode
+
+Run the client and an ephemeral daemon in a single container without a persistent daemon:
+
+<CodeGroup>
+
+```bash Privileged
+docker run \
+    -it \
+    --rm \
+    --privileged \
+    -v /path/to/dir:/tmp/work \
+    --entrypoint buildctl-daemonless.sh \
+    moby/buildkit:master \
+        build \
+        --frontend dockerfile.v0 \
+        --local context=/tmp/work \
+        --local dockerfile=/tmp/work
+```
+
+```bash Rootless
+docker run \
+    -it \
+    --rm \
+    --security-opt seccomp=unconfined \
+    --security-opt apparmor=unconfined \
+    --security-opt systempaths=unconfined \
+    -v /path/to/dir:/tmp/work \
+    --entrypoint buildctl-daemonless.sh \
+    moby/buildkit:master-rootless \
+        build \
+        --frontend dockerfile.v0 \
+        --local context=/tmp/work \
+        --local dockerfile=/tmp/work
+```
+
+</CodeGroup>
+
+### Kubernetes
+
+For Kubernetes deployments, see the [`examples/kubernetes`](https://github.com/moby/buildkit/tree/master/examples/kubernetes) directory in the repository.
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build a Dockerfile and export an image with `buildctl`.
+  </Card>
+  <Card title="Introduction" icon="book-open" href="/introduction">
+    Learn about BuildKit's architecture, LLB, and the projects that use it.
+  </Card>
+</Columns>

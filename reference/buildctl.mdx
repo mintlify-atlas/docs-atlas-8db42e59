@@ -1,0 +1,613 @@
+---
+title: buildctl
+description: Command-line interface reference for buildctl, the client for the BuildKit daemon.
+---
+
+`buildctl` is the command-line interface to `buildkitd`. It connects to a running BuildKit daemon and drives builds, inspects cache, and runs debug utilities.
+
+## Synopsis
+
+```bash
+buildctl [global options] command [command options] [arguments...]
+```
+
+## Global options
+
+<ParamField path="--debug" type="bool" default="false">
+  Enable debug output in logs.
+</ParamField>
+
+<ParamField path="--addr" type="string" default="unix:///run/buildkit/buildkitd.sock">
+  Address of the buildkitd daemon. Overridden by the `BUILDKIT_HOST` environment variable when set.
+</ParamField>
+
+<ParamField path="--log-format" type="string" default="text">
+  Log formatter. Accepted values: `json`, `text`.
+</ParamField>
+
+<ParamField path="--tlsservername" type="string">
+  Server name used for TLS certificate validation when connecting to buildkitd over TCP.
+</ParamField>
+
+<ParamField path="--tlscacert" type="string">
+  Path to the CA certificate used to validate the server certificate.
+</ParamField>
+
+<ParamField path="--tlscert" type="string">
+  Path to the client certificate for mutual TLS authentication.
+</ParamField>
+
+<ParamField path="--tlskey" type="string">
+  Path to the client private key for mutual TLS authentication.
+</ParamField>
+
+<ParamField path="--tlsdir" type="string">
+  Directory containing CA certificate, client certificate, and client key. Supported file names are `ca.pem`, `cert.pem`, `key.pem` or `ca.crt`, `tls.crt`, `tls.key`.
+</ParamField>
+
+<ParamField path="--timeout" type="int" default="5">
+  Timeout in seconds for establishing the backend connection.
+</ParamField>
+
+<ParamField path="--wait" type="bool" default="false">
+  Block RPCs until the connection to buildkitd becomes available rather than failing immediately.
+</ParamField>
+
+## Connecting to buildkitd
+
+`buildctl` connects to a running `buildkitd` instance using a URL of the form `<protocol>://<address>`. Supported protocols:
+
+- **Unix-domain socket** — `unix://path/to/socket`
+
+  ```bash
+  buildctl --addr unix:///run/buildkit/buildkitd.sock du
+  ```
+
+- **TCP socket** — `tcp://<host>:<port>`
+
+  ```bash
+  buildctl --addr tcp://10.0.0.1:2555 du
+  ```
+
+<Tip>
+Set the `BUILDKIT_HOST` environment variable to avoid passing `--addr` on every invocation.
+
+```bash
+export BUILDKIT_HOST=unix:///run/buildkit/buildkitd.sock
+```
+</Tip>
+
+## Commands
+
+### `buildctl build`
+
+Execute a build against the daemon.
+
+```bash
+buildctl build [options]
+```
+
+**Example — build and push an image using Dockerfile:**
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --opt target=foo \
+  --opt build-arg:foo=bar \
+  --local context=. \
+  --local dockerfile=. \
+  --output type=image,name=docker.io/username/image,push=true
+```
+
+#### Build options
+
+<ParamField path="--output, -o" type="string">
+  Define exports for the build result as a comma-separated list of `key=value` pairs. The first pair must be `type=<type>`.
+
+  <AccordionGroup>
+    <Accordion title="type=image">
+      Produce a container image.
+
+      ```bash
+      --output type=image,name=docker.io/username/image,push=true
+      ```
+
+      | Key | Description |
+      |-----|-------------|
+      | `name` | Image reference (e.g. `docker.io/username/image`) |
+      | `push` | Push to registry when `true` |
+      | `compression` | Layer compression: `gzip`, `estargz`, `zstd` |
+      | `oci-mediatypes` | Use OCI media types when `true` |
+    </Accordion>
+    <Accordion title="type=local">
+      Export the build result to a local directory.
+
+      ```bash
+      --output type=local,dest=./output
+      ```
+
+      | Key | Description |
+      |-----|-------------|
+      | `dest` | Destination directory path |
+    </Accordion>
+    <Accordion title="type=tar">
+      Export the build result as a tar archive.
+
+      ```bash
+      --output type=tar,dest=./output.tar
+      ```
+
+      | Key | Description |
+      |-----|-------------|
+      | `dest` | Destination file path |
+    </Accordion>
+    <Accordion title="type=oci">
+      Export in OCI image layout format.
+
+      ```bash
+      --output type=oci,dest=./image.tar
+      ```
+
+      | Key | Description |
+      |-----|-------------|
+      | `dest` | Destination tar file |
+    </Accordion>
+    <Accordion title="type=docker">
+      Export in Docker image tarball format.
+
+      ```bash
+      --output type=docker,name=myimage,dest=./image.tar
+      ```
+
+      | Key | Description |
+      |-----|-------------|
+      | `name` | Image name |
+      | `dest` | Destination tar file |
+    </Accordion>
+    <Accordion title="type=registry">
+      Push directly to a registry (alias for `type=image,push=true`).
+
+      ```bash
+      --output type=registry,name=docker.io/username/image
+      ```
+    </Accordion>
+  </AccordionGroup>
+</ParamField>
+
+<ParamField path="--progress" type="string" default="auto">
+  Set type of progress output. Accepted values:
+
+  - `auto` — choose automatically based on terminal type
+  - `plain` — plain text output, shows container stdout/stderr
+  - `tty` — interactive TTY progress display
+  - `rawjson` — emit raw JSON progress events
+</ParamField>
+
+<ParamField path="--trace" type="string">
+  Path to a file where trace data will be written. Tracing is disabled by default.
+</ParamField>
+
+<ParamField path="--local" type="string">
+  Allow the build to access a local directory. Format: `name=path`. May be specified multiple times.
+
+  ```bash
+  --local context=. --local dockerfile=.
+  ```
+</ParamField>
+
+<ParamField path="--oci-layout" type="string">
+  Allow the build to access OCI images stored in a local OCI layout directory. Format: `name=path`.
+
+  ```bash
+  --oci-layout foo=/var/lib/oci
+  ```
+</ParamField>
+
+<ParamField path="--frontend" type="string">
+  Define the frontend used to parse the build descriptor. Built-in options:
+
+  - `dockerfile.v0` — Dockerfile frontend built into buildkitd
+  - `gateway.v0` — use any OCI image as a frontend via `--opt source=<image>`
+</ParamField>
+
+<ParamField path="--opt" type="string">
+  Set a frontend-specific option as `key=value`. May be specified multiple times.
+
+  **Dockerfile frontend options:**
+  - `--opt target=<stage>` — build only to the named stage
+  - `--opt build-arg:NAME=VALUE` — set a build argument
+  - `--opt context:<source>=<target>` — override a named build context
+
+  **Gateway frontend:**
+  - `--opt source=<image>` — the OCI image to use as the gateway frontend
+
+  ```bash
+  --opt context:alpine=docker-image://docker.io/library/ubuntu:latest
+  --opt context:alpine=local:foo1
+  --opt context:alpine=oci-layout://foo2@sha256:<digest>
+  --opt context:alpine=https://example.com/foo/bar.git
+  ```
+</ParamField>
+
+<ParamField path="--no-cache" type="bool" default="false">
+  Disable cache for all build vertices.
+</ParamField>
+
+<ParamField path="--export-cache" type="string">
+  Export the build cache at completion. Format: `type=<type>,key=value,...`
+
+  ```bash
+  --export-cache type=registry,ref=example.com/foo/bar
+  --export-cache type=local,dest=path/to/dir
+  ```
+</ParamField>
+
+<ParamField path="--import-cache" type="string">
+  Import cache from an external location before the build. Format: `type=<type>,key=value,...`
+
+  ```bash
+  --import-cache type=registry,ref=example.com/foo/bar
+  --import-cache type=local,src=path/to/dir
+  ```
+</ParamField>
+
+<ParamField path="--secret" type="string">
+  Expose a secret to the build. Format: `id=secretname,src=filepath`
+
+  ```bash
+  --secret id=mysecret,src=/path/to/secret.txt
+  ```
+</ParamField>
+
+<ParamField path="--allow" type="string">
+  Grant an extra privileged entitlement to the build. Accepted values: `network.host`, `security.insecure`, `device`.
+
+  ```bash
+  --allow network.host
+  ```
+</ParamField>
+
+<ParamField path="--ssh" type="string">
+  Forward the SSH agent or a raw Unix socket into the build. Format: `default` or `<id>[=<socket>]`.
+
+  ```bash
+  --ssh default
+  --ssh mykey=/path/to/socket
+  ```
+</ParamField>
+
+<ParamField path="--metadata-file" type="string">
+  Write build metadata (such as the image digest) to a file as JSON.
+</ParamField>
+
+<ParamField path="--source-policy-file" type="string">
+  Read a source policy from a JSON file, which controls how source references are resolved.
+</ParamField>
+
+<ParamField path="--ref-file" type="string">
+  Write the build reference to a file after completion.
+</ParamField>
+
+<ParamField path="--registry-auth-tlscontext" type="string">
+  Override TLS configuration used when authenticating with registries. Format: `host=https://myserver:2376,insecure=false,ca=/path/to/ca.crt,cert=/path/to/cert.crt,key=/path/to/key.crt`
+</ParamField>
+
+#### Frontend
+
+The frontend parses the build descriptor and converts it to LLB operations that buildkitd executes.
+
+```bash
+# Built-in Dockerfile frontend
+buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+
+# Gateway frontend: use docker/dockerfile image as the frontend
+buildctl build \
+    --frontend gateway.v0 \
+    --opt source=docker/dockerfile \
+    --local context=. \
+    --local dockerfile=.
+```
+
+#### Local sources
+
+Local sources pass directories from the buildctl execution environment to buildkitd.
+
+```bash
+# Expose /var/lib/test1 under the name "test1"
+buildctl build --local test1=/var/lib/test1
+
+# Expose an OCI layout directory under the name "foo"
+buildctl build --oci-layout foo=/var/lib/oci
+```
+
+The Dockerfile frontend expects two named contexts:
+- `context` — the build context directory
+- `dockerfile` — the directory containing the Dockerfile
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --local context=. \
+  --local dockerfile=.
+```
+
+#### Cache
+
+<Tabs>
+  <Tab title="Export cache">
+    Export cache layers generated during the build:
+
+    ```bash
+    # Export to a registry
+    buildctl build ... \
+      --export-cache type=registry,ref=example.com/foo/bar
+
+    # Export to a local directory
+    buildctl build ... \
+      --export-cache type=local,dest=path/to/dir
+    ```
+  </Tab>
+  <Tab title="Import cache">
+    Seed the local cache from an external source before building:
+
+    ```bash
+    # Import from a registry
+    buildctl build ... \
+      --import-cache type=registry,ref=example.com/foo/bar
+
+    # Import from a local directory
+    buildctl build ... \
+      --import-cache type=local,src=path/to/dir
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `buildctl du`
+
+Display disk usage of the build cache.
+
+```bash
+buildctl du [options]
+```
+
+<ParamField path="--filter, -f" type="string">
+  Filter records. May be specified multiple times.
+</ParamField>
+
+<ParamField path="--verbose, -v" type="bool" default="false">
+  Show detailed information for each cache entry including parents, mutable state, shared status, usage count, and last used time.
+</ParamField>
+
+<ParamField path="--format" type="string">
+  Format output using a Go template, e.g. `'{{json .}}'`.
+</ParamField>
+
+**Example:**
+
+```bash
+buildctl du
+buildctl du --verbose
+buildctl du --format '{{json .}}'
+```
+
+---
+
+### `buildctl prune`
+
+Remove build cache entries.
+
+```bash
+buildctl prune [options]
+```
+
+<ParamField path="--keep-duration" type="duration">
+  Keep cache entries newer than this duration. Entries older than this threshold are eligible for removal.
+</ParamField>
+
+<ParamField path="--keep-storage" type="float64">
+  Keep data below this storage limit (in MB).
+</ParamField>
+
+<ParamField path="--keep-storage-min" type="float64">
+  Always allow data above this size (in MB) to be retained regardless of other filters.
+</ParamField>
+
+<ParamField path="--free-storage" type="float64">
+  Target amount of free disk space to maintain (in MB).
+</ParamField>
+
+<ParamField path="--filter, -f" type="string">
+  Filter which records to prune. May be specified multiple times.
+</ParamField>
+
+<ParamField path="--all" type="bool" default="false">
+  Include internal and frontend references in the prune operation.
+</ParamField>
+
+<ParamField path="--verbose, -v" type="bool" default="false">
+  Show verbose output for each pruned entry.
+</ParamField>
+
+<ParamField path="--format" type="string">
+  Format output using a Go template, e.g. `'{{json .}}'`.
+</ParamField>
+
+**Example:**
+
+```bash
+# Prune all reclaimable cache
+buildctl prune
+
+# Prune, including internal references
+buildctl prune --all
+
+# Prune entries older than 48 hours
+buildctl prune --keep-duration 48h
+```
+
+---
+
+### `buildctl prune-histories`
+
+Remove build history records.
+
+```bash
+buildctl prune-histories [options]
+```
+
+<ParamField path="--format" type="string">
+  Format output using a Go template, e.g. `'{{json .}}'`.
+</ParamField>
+
+Pinned history records are not deleted. The output table columns are `TYPE`, `REF`, `CREATED`, `COMPLETED`, and `GENERATION`.
+
+---
+
+### `buildctl debug`
+
+A collection of debug utilities.
+
+```bash
+buildctl debug <subcommand> [options]
+```
+
+<AccordionGroup>
+  <Accordion title="buildctl debug dump-llb">
+    Dump an LLB definition in human-readable format. The LLB can be read from a file or from stdin. This command does not require the daemon to be running.
+
+    ```bash
+    buildctl debug dump-llb [--dot] [<llbfile>]
+    ```
+
+    **Options:**
+
+    <ParamField path="--dot" type="bool" default="false">
+      Output in Graphviz DOT format.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="buildctl debug dump-metadata">
+    Dump internal metadata for cache entries.
+
+    ```bash
+    buildctl debug dump-metadata
+    ```
+  </Accordion>
+
+  <Accordion title="buildctl debug workers">
+    List registered workers and their capabilities.
+
+    ```bash
+    buildctl debug workers [options]
+    ```
+
+    <ParamField path="--filter, -f" type="string">
+      containerd-style filter string. May be specified multiple times.
+    </ParamField>
+
+    <ParamField path="--verbose, -v" type="bool" default="false">
+      Show detailed information including platforms, labels, GC policies, and CDI devices.
+    </ParamField>
+
+    <ParamField path="--format" type="string">
+      Format output using a Go template, e.g. `'{{json .}}'`.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="buildctl debug info">
+    Display internal daemon information including BuildKit version.
+
+    ```bash
+    buildctl debug info [--format <template>]
+    ```
+
+    <ParamField path="--format" type="string">
+      Format output using a Go template, e.g. `'{{json .}}'`.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="buildctl debug histories">
+    List build history records.
+
+    ```bash
+    buildctl debug histories [--format <template>]
+    ```
+
+    <ParamField path="--format" type="string">
+      Format output using a Go template, e.g. `'{{json .}}'`.
+    </ParamField>
+
+    Output columns: `TYPE`, `REF`, `CREATED`, `COMPLETED`, `GENERATION`, `PINNED`.
+  </Accordion>
+
+  <Accordion title="buildctl debug logs">
+    Stream logs from a build reference.
+
+    ```bash
+    buildctl debug logs <ref>
+    ```
+  </Accordion>
+
+  <Accordion title="buildctl debug monitor">
+    Attach an interactive monitor to a running or completed build.
+
+    ```bash
+    buildctl debug monitor <ref>
+    ```
+  </Accordion>
+
+  <Accordion title="buildctl debug get">
+    Export a build result by reference.
+
+    ```bash
+    buildctl debug get <ref>
+    ```
+  </Accordion>
+
+  <Accordion title="buildctl debug ctl">
+    Control a build record — pin, unpin, or delete it.
+
+    ```bash
+    buildctl debug ctl <ref> [options]
+    ```
+
+    <ParamField path="--pin" type="bool" default="false">
+      Pin the build record so it will not be garbage collected.
+    </ParamField>
+
+    <ParamField path="--unpin" type="bool" default="false">
+      Unpin the build record so it may be garbage collected.
+    </ParamField>
+
+    <ParamField path="--delete" type="bool" default="false">
+      Delete the build record.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Environment variables
+
+<ParamField path="BUILDKIT_HOST" type="string">
+  Default address for buildkitd. Equivalent to passing `--addr`. Takes precedence over the compiled-in default.
+
+  ```bash
+  export BUILDKIT_HOST=unix:///run/buildkit/buildkitd.sock
+  export BUILDKIT_HOST=tcp://10.0.0.1:2555
+  ```
+</ParamField>
+
+<ParamField path="BUILDKIT_COLORS" type="string">
+  Control colored output in the progress display. Set to `0` or `false` to disable color.
+</ParamField>
+
+<ParamField path="BUILDKIT_TTY_LOG_LINES" type="string">
+  Number of log lines to show per vertex in TTY progress mode.
+</ParamField>
+
+<ParamField path="NO_COLOR" type="string">
+  When set (to any value), disables colored output. This follows the [no-color.org](https://no-color.org) convention.
+</ParamField>

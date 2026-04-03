@@ -1,0 +1,343 @@
+---
+title: Build cache management
+description: BuildKit supports multiple cache backends for importing and exporting build cache, along with garbage collection and cache inspection tools.
+---
+
+BuildKit can export and import build cache independently of the final build output. This allows you to reuse layers across builds, even on different machines.
+
+## Cache exporters overview
+
+BuildKit supports the following cache exporters via `--export-cache`:
+
+<CardGroup cols={2}>
+  <Card title="inline" icon="box">
+    Embeds cache into the image and pushes them to the registry together. Only supports `min` mode.
+  </Card>
+  <Card title="registry" icon="cloud">
+    Pushes the image and cache separately. Supports both `min` and `max` modes.
+  </Card>
+  <Card title="local" icon="folder">
+    Exports cache to a local directory in OCI Image Spec layout.
+  </Card>
+  <Card title="gha" icon="github">
+    Exports cache to the GitHub Actions Cache service.
+  </Card>
+  <Card title="s3" icon="database">
+    Exports cache to an AWS S3 bucket (experimental).
+  </Card>
+  <Card title="azblob" icon="server">
+    Exports cache to Azure Blob Storage (experimental).
+  </Card>
+</CardGroup>
+
+<Note>
+  `inline` and `registry` exporters both store cache in a registry. To import either, `--import-cache type=registry` is sufficient — the cache format does not need to be specified on import.
+</Note>
+
+## Inline cache
+
+Embeds cache metadata directly into the image config. The image layers are left untouched — only metadata is added.
+
+```bash
+buildctl build ... \
+  --output type=image,name=docker.io/username/image,push=true \
+  --export-cache type=inline \
+  --import-cache type=registry,ref=docker.io/username/image
+```
+
+<Warning>
+  The inline cache exporter only supports `min` cache mode. To use `max` mode, use the `registry` exporter instead.
+</Warning>
+
+<Note>
+  The standalone `buildctl` does **not** require `--opt build-arg:BUILDKIT_INLINE_CACHE=1`. That flag is only needed with `docker build` and `docker buildx`.
+</Note>
+
+## Registry cache
+
+Pushes the image and cache to separate registry references, enabling `max` mode caching.
+
+```bash
+buildctl build ... \
+  --output type=image,name=localhost:5000/myrepo:image,push=true \
+  --export-cache type=registry,ref=localhost:5000/myrepo:buildcache \
+  --import-cache type=registry,ref=localhost:5000/myrepo:buildcache
+```
+
+### Export options
+
+| Option | Description |
+|--------|-------------|
+| `type=registry` | Exporter type |
+| `mode=<min\|max>` | Cache layers to export. `min`: only final image layers. `max`: all intermediate layers. Default: `min` |
+| `ref=<ref>` | Repository reference for storing cache, e.g. `docker.io/user/image:tag` |
+| `image-manifest=<true\|false>` | Export cache manifest as OCI-compatible image manifest rather than manifest list. Default: `true` since v0.21. Must be used with `oci-mediatypes=true` |
+| `oci-mediatypes=<true\|false>` | Use OCI media types in exported manifests. Default: `true` since v0.8 |
+| `compression=<uncompressed\|gzip\|estargz\|zstd>` | Compression type for layers. `estargz` and `zstd` require `oci-mediatypes=true`. Default: `gzip` |
+| `compression-level=<value>` | Compression level: `0`–`9` for gzip/estargz, `0`–`22` for zstd |
+| `force-compression=true` | Forcibly recompress all layers |
+| `ignore-error=<false\|true>` | Ignore errors if cache export fails. Default: `false` |
+
+### Import options
+
+| Option | Description |
+|--------|-------------|
+| `type=registry` | Importer type |
+| `ref=<ref>` | Repository reference to retrieve cache from |
+
+## Local directory cache
+
+Exports cache to a local directory in [OCI Image Spec v1.0](https://github.com/opencontainers/image-spec) layout.
+
+```bash
+buildctl build ... --export-cache type=local,dest=path/to/output-dir
+buildctl build ... --import-cache type=local,src=path/to/input-dir
+```
+
+### Export options
+
+| Option | Description |
+|--------|-------------|
+| `type=local` | Exporter type |
+| `mode=<min\|max>` | Cache layers to export. Default: `min` |
+| `dest=<path>` | Destination directory |
+| `tag=<tag>` | Custom tag for the image written to the local index. Default: `latest` |
+| `image-manifest=<true\|false>` | Export as OCI image manifest. Default: `true` since v0.21. Requires `oci-mediatypes=true` |
+| `oci-mediatypes=<true\|false>` | Use OCI media types. Default: `true` since v0.8 |
+| `compression=<uncompressed\|gzip\|estargz\|zstd>` | Compression type. Default: `gzip` |
+| `compression-level=<value>` | Compression level |
+| `force-compression=true` | Forcibly recompress all layers |
+| `ignore-error=<false\|true>` | Ignore export errors. Default: `false` |
+
+### Import options
+
+| Option | Description |
+|--------|-------------|
+| `type=local` | Importer type |
+| `src=<path>` | Source directory |
+| `tag=<tag>` | Custom tag to read from local index. Default: `latest` |
+| `digest=sha256:<sha256digest>` | Explicit digest of the manifest list to import |
+
+## GitHub Actions cache
+
+Saves cache metadata and layers to GitHub's Cache service. This backend integrates with the GitHub Actions runner environment.
+
+```bash
+buildctl build ... \
+  --output type=image,name=docker.io/username/image,push=true \
+  --export-cache type=gha \
+  --import-cache type=gha
+```
+
+<Warning>
+  The GitHub Actions cache has a **10 GB size limit** shared across all caches in the repository. Exceeding this limit causes GitHub to evict older caches until the total is below 10 GB.
+</Warning>
+
+Caches are [scoped by branch](https://docs.github.com/en/actions/advanced-guides/caching-dependencies-to-speed-up-workflows#restrictions-for-accessing-a-cache): the default branch and target branches are available to all branches, but branch-specific caches are not shared across other branches.
+
+### Authentication
+
+The following attributes authenticate against the GitHub Actions Cache service API:
+
+| Attribute | Description |
+|-----------|-------------|
+| `url` | Cache server URL. Default: `$ACTIONS_CACHE_URL`, fallback `$ACTIONS_RESULTS_URL` |
+| `url_v2` | Cache v2 server URL when `$ACTIONS_CACHE_SERVICE_V2` is set. Default: `$ACTIONS_RESULTS_URL` |
+| `token` | Access token. Default: `$ACTIONS_RUNTIME_TOKEN` |
+
+<Note>
+  When using the [Docker Build Push Action](https://github.com/docker/build-push-action), `url` and `token` are set automatically. For inline `run` steps, include [crazy-max/ghaction-github-runtime](https://github.com/crazy-max/ghaction-github-runtime) in your workflow to expose the runtime.
+</Note>
+
+### Export options
+
+| Option | Description |
+|--------|-------------|
+| `type=gha` | Exporter type |
+| `mode=<min\|max>` | Cache layers to export. Default: `min` |
+| `scope=<scope>` | Scope for the cache object. Default: `buildkit` |
+| `ignore-error=<false\|true>` | Ignore export errors. Default: `false` |
+| `timeout=<duration>` | Timeout for cache export. Default: `10m` |
+
+### Import options
+
+| Option | Description |
+|--------|-------------|
+| `type=gha` | Importer type |
+| `scope=<scope>` | Scope for the cache object. Default: `buildkit` |
+| `timeout=<duration>` | Timeout for cache import. Default: `10m` |
+
+## S3 cache (experimental)
+
+Stores cache blobs and manifests in an AWS S3 bucket.
+
+```bash
+buildctl build ... \
+  --output type=image,name=docker.io/username/image,push=true \
+  --export-cache type=s3,region=eu-west-1,bucket=my_bucket,name=my_image \
+  --import-cache type=s3,region=eu-west-1,bucket=my_bucket,name=my_image
+```
+
+### Storage layout
+
+| Object | Path |
+|--------|------|
+| Blobs | `s3://<bucket>/<prefix><blobs_prefix>/<sha256>` (default: `s3://<bucket>/blobs/<sha256>`) |
+| Manifests | `s3://<bucket>/<prefix><manifests_prefix>/<name>` (default: `s3://<bucket>/manifests/<name>`) |
+
+### Authentication
+
+BuildKit relies on the [AWS Go SDK](https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html) for authentication. All standard methods are supported, including environment variables, config files, EC2 IAM profiles, and Web Identity Tokens (for Kubernetes IAM roles).
+
+<Warning>
+  AWS credentials must be available at the **buildkitd daemon** level, not just the client level.
+</Warning>
+
+To forward static credentials from a BuildKit client to the daemon:
+
+| Attribute | Description |
+|-----------|-------------|
+| `access_key_id` | AWS Access Key ID |
+| `secret_access_key` | AWS Secret Access Key |
+| `session_token` | AWS Session Token |
+
+### Export options
+
+| Option | Description |
+|--------|-------------|
+| `type=s3` | Exporter type |
+| `bucket` | S3 bucket name. Default: `$AWS_BUCKET` |
+| `region` | AWS region. Default: `$AWS_REGION` |
+| `mode=<min\|max>` | Cache layers to export. Default: `min` |
+| `prefix=<prefix>` | Global prefix for all stored files. Default: empty |
+| `name=<manifest>` | Manifest name. Default: `buildkit`. Multiple names separated by `;` are supported |
+| `blobs_prefix=<prefix>` | Prefix for blob storage. Default: `blobs/` |
+| `manifests_prefix=<prefix>` | Prefix for manifest storage. Default: `manifests/` |
+| `endpoint_url` | Custom S3 endpoint URL. Default: empty |
+| `use_path_style` | Put bucket name in URL path instead of hostname. Default: `false` |
+| `disable_accept_encoding` | Remove `DisableAcceptEncodingGzip` middleware. Useful for GCS and other S3-compatible backends. Default: `false` |
+| `touch_refresh=24h` | Interval at which unchanged blobs are "touched" on S3 to reset expiration. Manifests are always rewritten. Default: `24h` |
+| `upload_parallelism=4` | Number of layers uploaded to S3 in parallel. Each layer uses 5 threads via the AWS SDK upload manager. Default: `4` |
+| `ignore-error=<false\|true>` | Ignore export errors. Default: `false` |
+
+### Import options
+
+| Option | Description |
+|--------|-------------|
+| `type=s3` | Importer type |
+| `bucket` | S3 bucket name. Default: `$AWS_BUCKET` |
+| `region` | AWS region. Default: `$AWS_REGION` |
+| `prefix=<prefix>` | Global prefix. Default: empty |
+| `blobs_prefix=<prefix>` | Prefix for blobs. Default: `blobs/` |
+| `manifests_prefix=<prefix>` | Prefix for manifests. Default: `manifests/` |
+| `name=<manifest>` | Manifest name. Default: `buildkit` |
+
+## Azure Blob Storage cache (experimental)
+
+Stores cache in an Azure Blob Storage container.
+
+```bash
+buildctl build ... \
+  --output type=image,name=docker.io/username/image,push=true \
+  --export-cache type=azblob,account_url=https://myaccount.blob.core.windows.net,name=my_image \
+  --import-cache type=azblob,account_url=https://myaccount.blob.core.windows.net,name=my_image
+```
+
+### Storage layout
+
+| Object | Path |
+|--------|------|
+| Blobs | `<account_url>/<container>/<prefix><blobs_prefix>/<sha256>` (default: `<account_url>/<container>/blobs/<sha256>`) |
+| Manifests | `<account_url>/<container>/<prefix><manifests_prefix>/<name>` (default: `<account_url>/<container>/manifests/<name>`) |
+
+### Authentication
+
+Two authentication methods are supported:
+
+1. **Environment variables** supported by the [Azure SDK for Go](https://docs.microsoft.com/en-us/azure/developer/go/azure-sdk-authentication). The configuration must be available to the buildkitd daemon.
+2. **Secret Access Key**: use the `secret_access_key` attribute to specify the primary or secondary account key.
+
+<Note>
+  The account name can be specified with `account_name` (or `$BUILDKIT_AZURE_STORAGE_ACCOUNT_NAME`) if it is not part of the account URL hostname.
+</Note>
+
+### Export options
+
+| Option | Description |
+|--------|-------------|
+| `type=azblob` | Exporter type |
+| `account_url` | Azure Blob Storage account URL. Default: `$BUILDKIT_AZURE_STORAGE_ACCOUNT_URL` |
+| `container` | Container name. Default: `buildkit-cache` or `$BUILDKIT_AZURE_STORAGE_CONTAINER` |
+| `mode=<min\|max>` | Cache layers to export. Default: `min` |
+| `prefix=<prefix>` | Global prefix for stored files. Default: empty |
+| `name=<manifest>` | Manifest name. Default: `buildkit`. Multiple names separated by `;` are supported |
+| `blobs_prefix=<prefix>` | Prefix for blobs. Default: `blobs/` |
+| `manifests_prefix=<prefix>` | Prefix for manifests. Default: `manifests/` |
+| `ignore-error=<false\|true>` | Ignore export errors. Default: `false` |
+
+### Import options
+
+| Option | Description |
+|--------|-------------|
+| `type=azblob` | Importer type |
+| `account_url` | Azure Blob Storage account URL |
+| `container` | Container name |
+| `prefix=<prefix>` | Global prefix. Default: empty |
+| `blobs_prefix=<prefix>` | Prefix for blobs. Default: `blobs/` |
+| `manifests_prefix=<prefix>` | Prefix for manifests. Default: `manifests/` |
+| `name=<manifest>` | Manifest name. Default: `buildkit` |
+
+## Garbage collection
+
+BuildKit automatically garbage-collects its local build cache. GC behavior is configured in `/etc/buildkit/buildkitd.toml` (rootful) or `~/.config/buildkit/buildkitd.toml` (rootless).
+
+### Disk space thresholds
+
+The following settings apply to each worker (`worker.oci` or `worker.containerd`):
+
+| Setting | Description |
+|---------|-------------|
+| `reservedSpace` | Minimum disk space guaranteed to be retained. Usage below this is never reclaimed |
+| `maxUsedSpace` | Maximum disk space the worker may use before GC is triggered |
+| `minFreeSpace` | Target amount of free disk space the GC tries to maintain |
+
+Values can be an integer byte count (e.g. `512000000`), a string with a unit (e.g. `"512MB"`), or a percentage of total disk (e.g. `"10%"`).
+
+### GC policies
+
+You can define fine-grained policies with `[[worker.oci.gcpolicy]]` or `[[worker.containerd.gcpolicy]]`:
+
+```toml
+[[worker.oci.gcpolicy]]
+  reservedSpace = "512MB"
+  maxUsedSpace  = "1GB"
+  minFreeSpace  = "10GB"
+  keepDuration  = "48h"
+  filters       = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout" ]
+
+[[worker.oci.gcpolicy]]
+  all           = true
+  reservedSpace = 1024000000
+```
+
+`keepDuration` accepts an integer number of seconds (e.g. `172800`) or a duration string (e.g. `"48h"`).
+
+## Inspecting and pruning cache
+
+To show the current local build cache usage at `/var/lib/buildkit`:
+
+```bash
+buildctl du -v
+```
+
+To prune the local build cache:
+
+```bash
+buildctl prune
+```
+
+## Consistent hashing for multi-daemon clusters
+
+If you run multiple BuildKit daemon instances and want to share cache without a registry, use client-side load balancing with consistent hashing. This routes builds for the same source to the same daemon, maximizing cache reuse.
+
+See the example at [`examples/kubernetes/consistenthash`](https://github.com/moby/buildkit/tree/master/examples/kubernetes/consistenthash).

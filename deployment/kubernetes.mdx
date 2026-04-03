@@ -1,0 +1,504 @@
+---
+title: Kubernetes Deployment
+description: Deploy the buildkitd daemon on Kubernetes using Pod, Deployment, StatefulSet, or Job manifests, with rootless and consistent hashing support.
+---
+
+BuildKit can be deployed on Kubernetes in several configurations depending on your use case. The official example manifests are available in [`examples/kubernetes`](https://github.com/moby/buildkit/tree/master/examples/kubernetes).
+
+<Note>
+  It is recommended to use rootless manifests (`*.rootless.yaml`) to minimize the chance of container breakout attacks.
+</Note>
+
+## Deployment options
+
+<CardGroup cols={2}>
+  <Card title="Pod" icon="cube">
+    Good for quick-start and development. Connect via `kube-pod://` address scheme.
+  </Card>
+  <Card title="Deployment + Service" icon="server">
+    Good for random load balancing with registry-side cache. Requires mTLS for security.
+  </Card>
+  <Card title="StatefulSet" icon="list-ol">
+    Good for client-side load balancing without registry-side cache. Used with consistent hashing.
+  </Card>
+  <Card title="Job" icon="play">
+    Good when you don't want persistent daemon pods. Runs builds as one-shot jobs using daemonless mode.
+  </Card>
+</CardGroup>
+
+## Manifest variants
+
+Each workload type comes in three security variants:
+
+| Variant | Description |
+|---|---|
+| `*.privileged.yaml` | Launches the Pod as the fully privileged root user |
+| `*.rootless.yaml` | Launches the Pod as a non-root user with UID 1000 |
+| `*.userns.yaml` | Launches the Pod as a non-root user with UID determined by kubelet (requires `UserNamespacesSupport` feature gate) |
+
+## Pod
+
+A Pod is the simplest way to get started. Connect to it using the `kube-pod://` scheme.
+
+```bash
+kubectl apply -f pod.rootless.yaml
+```
+
+```bash
+buildctl \
+  --addr kube-pod://buildkitd \
+  build --frontend dockerfile.v0 --local context=/path/to/dir --local dockerfile=/path/to/dir
+```
+
+<Warning>
+  The `kube-pod://` connection helper requires a Kubernetes role that can access `pods/exec` resources. If `pods/exec` is not accessible, use a `Service` instead.
+</Warning>
+
+**Example `pod.rootless.yaml`:**
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: buildkitd
+# see buildkit/docs/rootless.md for caveats of rootless mode
+spec:
+  containers:
+    - name: buildkitd
+      image: moby/buildkit:master-rootless
+      args:
+        - --oci-worker-no-process-sandbox
+      readinessProbe:
+        exec:
+          command:
+            - buildctl
+            - debug
+            - workers
+        initialDelaySeconds: 5
+        periodSeconds: 30
+      livenessProbe:
+        exec:
+          command:
+            - buildctl
+            - debug
+            - workers
+        initialDelaySeconds: 5
+        periodSeconds: 30
+      securityContext:
+        # Needs Kubernetes >= 1.19
+        seccompProfile:
+          type: Unconfined
+        # Needs Kubernetes >= 1.30
+        appArmorProfile:
+          type: Unconfined
+        # To change UID/GID, you need to rebuild the image
+        runAsUser: 1000
+        runAsGroup: 1000
+      volumeMounts:
+        - mountPath: /home/user/.local/share/buildkit
+          name: buildkitd
+  volumes:
+    - name: buildkitd
+      emptyDir: {}
+```
+
+## Deployment + Service
+
+A `Deployment` with a `Service` enables random load balancing across multiple replicas. Setting up mTLS is highly recommended.
+
+<Steps>
+  <Step title="Generate TLS certificates">
+    Use the provided script to generate certificates for the daemon:
+
+    ```bash
+    ./create-certs.sh 127.0.0.1
+    ```
+
+    This creates a `Secret` manifest named `buildkit-daemon-certs`.
+  </Step>
+  <Step title="Apply the certificate secret">
+    ```bash
+    kubectl apply -f .certs/buildkit-daemon-certs.yaml
+    ```
+  </Step>
+  <Step title="Apply the Deployment and Service">
+    ```bash
+    kubectl apply -f deployment+service.rootless.yaml
+    kubectl scale --replicas=10 deployment/buildkitd
+    ```
+  </Step>
+  <Step title="Connect buildctl via port-forward">
+    ```bash
+    kubectl port-forward service/buildkitd 1234
+
+    buildctl \
+      --addr tcp://127.0.0.1:1234 \
+      --tlscacert .certs/client/ca.pem \
+      --tlscert .certs/client/cert.pem \
+      --tlskey .certs/client/key.pem \
+      build --frontend dockerfile.v0 --local context=/path/to/dir --local dockerfile=/path/to/dir
+    ```
+  </Step>
+</Steps>
+
+<Tabs>
+  <Tab title="Privileged manifest">
+    ```yaml
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      labels:
+        app: buildkitd
+      name: buildkitd
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app: buildkitd
+      template:
+        metadata:
+          labels:
+            app: buildkitd
+        spec:
+          containers:
+            - name: buildkitd
+              image: moby/buildkit:master
+              args:
+                - --addr
+                - unix:///run/buildkit/buildkitd.sock
+                - --addr
+                - tcp://0.0.0.0:1234
+                - --tlscacert
+                - /certs/ca.pem
+                - --tlscert
+                - /certs/cert.pem
+                - --tlskey
+                - /certs/key.pem
+              readinessProbe:
+                exec:
+                  command:
+                    - buildctl
+                    - debug
+                    - workers
+                initialDelaySeconds: 5
+                periodSeconds: 30
+              livenessProbe:
+                exec:
+                  command:
+                    - buildctl
+                    - debug
+                    - workers
+                initialDelaySeconds: 5
+                periodSeconds: 30
+              securityContext:
+                privileged: true
+              ports:
+                - containerPort: 1234
+              volumeMounts:
+                - name: certs
+                  readOnly: true
+                  mountPath: /certs
+          volumes:
+            # buildkit-daemon-certs must contain ca.pem, cert.pem, and key.pem
+            - name: certs
+              secret:
+                secretName: buildkit-daemon-certs
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      labels:
+        app: buildkitd
+      name: buildkitd
+    spec:
+      ports:
+        - port: 1234
+          protocol: TCP
+      selector:
+        app: buildkitd
+    ```
+  </Tab>
+  <Tab title="Rootless manifest">
+    ```yaml
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      labels:
+        app: buildkitd
+      name: buildkitd
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app: buildkitd
+      template:
+        metadata:
+          labels:
+            app: buildkitd
+        # see buildkit/docs/rootless.md for caveats of rootless mode
+        spec:
+          containers:
+            - name: buildkitd
+              image: moby/buildkit:master-rootless
+              args:
+                - --addr
+                - unix:///run/user/1000/buildkit/buildkitd.sock
+                - --addr
+                - tcp://0.0.0.0:1234
+                - --tlscacert
+                - /certs/ca.pem
+                - --tlscert
+                - /certs/cert.pem
+                - --tlskey
+                - /certs/key.pem
+                - --oci-worker-no-process-sandbox
+              readinessProbe:
+                exec:
+                  command:
+                    - buildctl
+                    - debug
+                    - workers
+                initialDelaySeconds: 5
+                periodSeconds: 30
+              livenessProbe:
+                exec:
+                  command:
+                    - buildctl
+                    - debug
+                    - workers
+                initialDelaySeconds: 5
+                periodSeconds: 30
+              securityContext:
+                # Needs Kubernetes >= 1.19
+                seccompProfile:
+                  type: Unconfined
+                # Needs Kubernetes >= 1.30
+                appArmorProfile:
+                  type: Unconfined
+                runAsUser: 1000
+                runAsGroup: 1000
+              ports:
+                - containerPort: 1234
+              volumeMounts:
+                - name: certs
+                  readOnly: true
+                  mountPath: /certs
+                - mountPath: /home/user/.local/share/buildkit
+                  name: buildkitd
+          volumes:
+            - name: certs
+              secret:
+                secretName: buildkit-daemon-certs
+            - name: buildkitd
+              emptyDir: {}
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      labels:
+        app: buildkitd
+      name: buildkitd
+    spec:
+      ports:
+        - port: 1234
+          protocol: TCP
+      selector:
+        app: buildkitd
+    ```
+  </Tab>
+</Tabs>
+
+## StatefulSet
+
+A `StatefulSet` gives each pod a stable identity, which is required for consistent hashing.
+
+```bash
+kubectl apply -f statefulset.rootless.yaml
+kubectl scale --replicas=10 statefulset/buildkitd
+```
+
+Connect to a specific pod by name:
+
+```bash
+buildctl \
+  --addr kube-pod://buildkitd-4 \
+  build --frontend dockerfile.v0 --local context=/path/to/dir --local dockerfile=/path/to/dir
+```
+
+**Example `statefulset.rootless.yaml`:**
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app: buildkitd
+  name: buildkitd
+spec:
+  serviceName: buildkitd
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: buildkitd
+  template:
+    metadata:
+      labels:
+        app: buildkitd
+    # see buildkit/docs/rootless.md for caveats of rootless mode
+    spec:
+      containers:
+        - name: buildkitd
+          image: moby/buildkit:master-rootless
+          args:
+            - --oci-worker-no-process-sandbox
+          readinessProbe:
+            exec:
+              command:
+                - buildctl
+                - debug
+                - workers
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          livenessProbe:
+            exec:
+              command:
+                - buildctl
+                - debug
+                - workers
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          securityContext:
+            seccompProfile:
+              type: Unconfined
+            appArmorProfile:
+              type: Unconfined
+            runAsUser: 1000
+            runAsGroup: 1000
+          volumeMounts:
+            - mountPath: /home/user/.local/share/buildkit
+              name: buildkitd
+      volumes:
+        - name: buildkitd
+          emptyDir: {}
+```
+
+## Job
+
+A `Job` runs a build as a one-shot operation using `buildctl-daemonless.sh`. No persistent daemon pod is left running after the build completes.
+
+```bash
+kubectl apply -f job.rootless.yaml
+```
+
+**Example `job.rootless.yaml`:**
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: buildkit
+spec:
+  template:
+    # see buildkit/docs/rootless.md for caveats of rootless mode
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: prepare
+          image: busybox
+          command:
+            - sh
+            - -c
+            - "echo -e 'FROM alpine\nRUN apk add gcc\n' > /workspace/Dockerfile"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      containers:
+        - name: buildkit
+          image: moby/buildkit:master-rootless
+          env:
+            - name: BUILDKITD_FLAGS
+              value: --oci-worker-no-process-sandbox
+          command:
+            - buildctl-daemonless.sh
+          args:
+            - build
+            - --frontend
+            - dockerfile.v0
+            - --local
+            - context=/workspace
+            - --local
+            - dockerfile=/workspace
+          securityContext:
+            seccompProfile:
+              type: Unconfined
+            appArmorProfile:
+              type: Unconfined
+            runAsUser: 1000
+            runAsGroup: 1000
+          volumeMounts:
+            - name: workspace
+              readOnly: true
+              mountPath: /workspace
+            - mountPath: /home/user/.local/share/buildkit
+              name: buildkitd
+      # To push the image, mount ~/.docker/config.json and set $DOCKER_CONFIG.
+      volumes:
+        - name: workspace
+          emptyDir: {}
+        - name: buildkitd
+          emptyDir: {}
+```
+
+<Note>
+  To push the image to a registry, add `--output type=image,name=docker.io/username/image,push=true` to the `args` and mount `~/.docker/config.json`, setting `$DOCKER_CONFIG` to `/path/to/.docker`.
+</Note>
+
+## Consistent hashing
+
+If you have multiple `buildkitd` instances and want to use daemon-local cache efficiently without a registry-side cache, use client-side consistent hashing with a `StatefulSet`.
+
+The key idea: define a consistent hash key per build (e.g. `<REPO NAME>:<CONTEXT PATH>`), then route each build to the same pod using that key. This maximizes cache hits across repeated builds of the same project.
+
+<Steps>
+  <Step title="Deploy a StatefulSet">
+    ```bash
+    kubectl apply -f statefulset.rootless.yaml
+    kubectl scale --replicas=10 statefulset/buildkitd
+    ```
+  </Step>
+  <Step title="Build the consistent hash tool">
+    From the `examples/kubernetes/consistenthash` directory:
+
+    ```bash
+    go build -o consistenthash .
+    ```
+  </Step>
+  <Step title="Determine the target pod">
+    Define a key string (e.g. `github.com/example/project:some/directory`) and find the pod:
+
+    ```bash
+    pod=$(./show-running-pods.sh | consistenthash $key)
+    ```
+  </Step>
+  <Step title="Run the build against that pod">
+    ```bash
+    export BUILDKIT_HOST=kube-pod://$pod
+    buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+    ```
+  </Step>
+</Steps>
+
+## Rootless deployment considerations
+
+The rootless Kubernetes manifests use `--oci-worker-no-process-sandbox` because Kubernetes lacks the equivalent of Docker's `systempaths=unconfined`. Note the following caveats:
+
+- `--oci-worker-no-process-sandbox` avoids creating a new PID namespace and mounting a new `/proc`, but it cannot terminate processes that did not exit during an `ExecOp`.
+- It also allows `ExecOp` containers to `kill` (and potentially `ptrace` depending on seccomp configuration) arbitrary processes in the BuildKit daemon container.
+- `seccompProfile: type: Unconfined` requires Kubernetes >= 1.19.
+- `appArmorProfile: type: Unconfined` requires Kubernetes >= 1.30.
+
+For some Linux distributions and node OS configurations, additional setup is required. See the [rootless deployment guide](/deployment/rootless) for details.

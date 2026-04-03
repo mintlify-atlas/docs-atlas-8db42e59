@@ -1,0 +1,256 @@
+---
+title: Rootless Mode
+description: Run the buildkitd daemon without root privileges using RootlessKit, rootless containerd, or the rootless container image.
+---
+
+Rootless mode allows running the `buildkitd` daemon as a non-root user. This reduces the impact of potential container breakout vulnerabilities because the daemon process itself does not have root access on the host.
+
+## Known limitations
+
+<Warning>
+  - Using the `overlayfs` snapshotter requires kernel >= 5.11 or an Ubuntu kernel. On kernel >= 4.18, `fuse-overlayfs` is used instead. On kernel < 4.18, the `native` snapshotter is used.
+  - Network mode is always set to `network.host` in rootless mode.
+</Warning>
+
+## Running with RootlessKit (OCI worker)
+
+The OCI worker is the default worker backend (using `runc`). To run it rootlessly, [RootlessKit](https://github.com/rootless-containers/rootlesskit/) must be installed.
+
+```bash
+rootlesskit buildkitd
+```
+
+```bash
+buildctl --addr unix:///run/user/$UID/buildkit/buildkitd.sock build ...
+```
+
+<Tip>
+  To isolate the BuildKit daemon's network namespace from the host (recommended):
+
+  ```bash
+  rootlesskit --net=slirp4netns --copy-up=/etc --disable-host-loopback buildkitd
+  ```
+</Tip>
+
+## Running with rootless containerd (containerd worker)
+
+[RootlessKit](https://github.com/rootless-containers/rootlesskit/) must be installed. Run containerd in rootless mode following [containerd's rootless documentation](https://github.com/containerd/containerd/blob/main/docs/rootless.md).
+
+```bash
+containerd-rootless.sh
+
+CONTAINERD_NAMESPACE=default containerd-rootless-setuptool.sh install-buildkit-containerd
+```
+
+<AccordionGroup>
+  <Accordion title="Advanced: manual command line flags">
+    Alternatively, specify the full flags manually:
+
+    ```bash
+    containerd-rootless.sh --config /path/to/config.toml
+
+    containerd-rootless-setuptool.sh nsenter -- buildkitd --oci-worker=false --containerd-worker=true
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Containerized rootless deployment
+
+### Docker
+
+```bash
+docker run \
+  --name buildkitd \
+  -d \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  moby/buildkit:rootless
+
+buildctl --addr docker-container://buildkitd build ...
+```
+
+<Tip>
+  If you don't mind using `--privileged` (almost safe for rootless), the flags can be shortened:
+
+  ```bash
+  docker run --name buildkitd -d --privileged moby/buildkit:rootless
+  ```
+</Tip>
+
+**Why each security option is needed:**
+
+| Flag | Reason |
+|---|---|
+| `seccomp=unconfined` | Allows syscalls such as `unshare` (used by runc) and `mount` (used by snapshotters) |
+| `apparmor=unconfined` | Allows mounting filesystems. Not needed if the host OS does not use AppArmor |
+| `systempaths=unconfined` | Disables `/proc` masks so each `RUN` instruction can have a dedicated `/proc` filesystem. Safe when running `buildkitd` as non-root |
+
+<Note>
+  Instead of `--security-opt systempaths=unconfined`, you can use `--oci-worker-no-process-sandbox` (a flag of `buildkitd`, not `docker`) to avoid creating a new PID namespace. However, this is discouraged because it cannot terminate processes that did not exit during an `ExecOp`, and it allows `ExecOp` containers to `kill` arbitrary processes in the BuildKit daemon container.
+</Note>
+
+### Kubernetes
+
+See the [Kubernetes deployment guide](/deployment/kubernetes) for rootless manifest examples. The rootless Kubernetes manifests use `--oci-worker-no-process-sandbox` because Kubernetes lacks the equivalent of `systempaths=unconfined`.
+
+```bash
+kubectl apply -f deployment+service.rootless.yaml
+```
+
+## Snapshotters in rootless mode
+
+The snapshotter used depends on the kernel version:
+
+| Kernel version | Snapshotter used |
+|---|---|
+| >= 5.11 (or Ubuntu kernel) | `overlayfs` |
+| >= 4.18, < 5.11 | `fuse-overlayfs` |
+| < 4.18 | `native` |
+
+## Changing UID/GID configuration
+
+The `moby/buildkit:rootless` image uses the following UID/GID mapping:
+
+| Actual ID (host / daemon container) | Mapped ID (build executor containers) |
+|---|---|
+| 1000 | 0 |
+| 100000 | 1 |
+| ... | ... |
+| 165535 | 65536 |
+
+You can inspect the running container to confirm:
+
+```bash
+docker exec buildkitd id
+# uid=1000(user) gid=1000(user)
+
+docker exec buildkitd cat /etc/subuid
+# user:100000:65536
+```
+
+To change the UID/GID configuration, you must modify and rebuild the BuildKit image manually:
+
+```bash
+vi Dockerfile
+make images
+docker run ... moby/buildkit:local-rootless ...
+```
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="Error related to overlayfs">
+    Try running `buildkitd` with `fuse-overlayfs` instead:
+
+    ```bash
+    rootlesskit buildkitd --oci-worker-snapshotter=fuse-overlayfs
+    ```
+  </Accordion>
+
+  <Accordion title="Error related to fuse-overlayfs">
+    Run `docker run` with `--device /dev/fuse`.
+
+    Also try switching to the native snapshotter:
+
+    ```bash
+    rootlesskit buildkitd --oci-worker-snapshotter=native
+    ```
+  </Accordion>
+
+  <Accordion title="Error related to newuidmap or /etc/subuid">
+    See [https://rootlesscontaine.rs/getting-started/common/subuid/](https://rootlesscontaine.rs/getting-started/common/subuid/).
+  </Accordion>
+
+  <Accordion title='Error: Options:[rbind ro]}: operation not permitted'>
+    Make sure to mount an `emptyDir` volume on `/home/user/.local/share/buildkit`.
+  </Accordion>
+
+  <Accordion title="Error: fork/exec /proc/self/exe: no space left on device (max_user_namespaces)">
+    The warning `"/proc/sys/user/max_user_namespaces needs to be set to non-zero."` confirms the cause.
+
+    Run the following on the host nodes:
+
+    ```bash
+    sysctl -w user.max_user_namespaces=63359
+    ```
+
+    On Kubernetes, see [`examples/kubernetes/sysctl-userns.privileged.yaml`](https://github.com/moby/buildkit/blob/master/examples/kubernetes/sysctl-userns.privileged.yaml).
+  </Accordion>
+
+  <Accordion title="Error: fork/exec /proc/self/exe: permission denied (apparmor_restrict_unprivileged_userns)">
+    The message `"This error might have happened because /proc/sys/kernel/apparmor_restrict_unprivileged_userns is set to 1"` confirms the cause.
+
+    Add the following to `/etc/sysctl.conf` (or `/etc/sysctl.d`) and apply:
+
+    ```bash
+    echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/99-buildkit.conf
+    sudo sysctl -p
+    ```
+  </Accordion>
+
+  <Accordion title="Error: mount proc:/proc ... operation not permitted">
+    This error occurs when BuildKit is running in a container without the `--security-opt systempaths=unconfined` flag. Add that flag to your `docker run` command.
+  </Accordion>
+</AccordionGroup>
+
+## Distribution-specific notes
+
+Using an Ubuntu kernel is recommended for the best rootless experience.
+
+<AccordionGroup>
+  <Accordion title="Ubuntu 24.04 or later">
+    Add the following to `/etc/sysctl.conf` (or `/etc/sysctl.d`) and apply:
+
+    ```bash
+    kernel.apparmor_restrict_unprivileged_userns=0
+    ```
+
+    ```bash
+    sudo sysctl -p
+    ```
+  </Accordion>
+
+  <Accordion title="Container-Optimized OS (Google)">
+    Mount an `emptyDir` volume on `/home/user/.local/share/buildkit`. The default `VOLUME` in the Dockerfile does not work with rootless on Google's Container-Optimized OS because it is mounted with `nosuid,nodev`.
+
+    ```yaml
+    spec:
+      containers:
+        - name: buildkitd
+          volumeMounts:
+            - mountPath: /home/user/.local/share/buildkit
+              name: buildkitd
+      volumes:
+        - name: buildkitd
+          emptyDir: {}
+    ```
+  </Accordion>
+
+  <Accordion title="Bottlerocket OS">
+    Set `user.max_user_namespaces` to a positive integer via the [API settings](https://github.com/bottlerocket-os/bottlerocket#kernel-settings):
+
+    ```toml
+    [settings.kernel.sysctl]
+    "user.max_user_namespaces" = "16384"
+    ```
+
+    See [`examples/eksctl/bottlerocket.yaml`](https://github.com/moby/buildkit/blob/master/examples/eksctl/bottlerocket.yaml) for an example EKS Node Group configuration.
+  </Accordion>
+
+  <Accordion title="Debian GNU/Linux 10">
+    Add `kernel.unprivileged_userns_clone=1` to `/etc/sysctl.conf` (or `/etc/sysctl.d`) and run `sudo sysctl -p`. This step is not needed for Debian GNU/Linux 11 and later.
+  </Accordion>
+
+  <Accordion title="RHEL/CentOS 7">
+    Add `user.max_user_namespaces=28633` to `/etc/sysctl.conf` (or `/etc/sysctl.d`) and run `sudo sysctl -p`. This step is not needed for RHEL/CentOS 8 and later.
+  </Accordion>
+
+  <Accordion title="Fedora (before kernel 5.13)">
+    You may need to disable SELinux, or run BuildKit with:
+
+    ```bash
+    rootlesskit buildkitd --oci-worker-snapshotter=fuse-overlayfs
+    ```
+  </Accordion>
+</AccordionGroup>

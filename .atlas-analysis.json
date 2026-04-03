@@ -1,0 +1,122 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "BuildKit",
+  "projectDescription": "A concurrent, cache-efficient build toolkit that converts source code to build artifacts using a pluggable architecture and the LLB intermediate format.",
+  "theme": "aspen",
+  "primaryColor": "#848c8e",
+  "lightColor": "#11161e",
+  "darkColor": "#cfd0d2",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/architecture",
+              "concepts/llb",
+              "concepts/frontends",
+              "concepts/workers"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deployment/daemon-configuration",
+              "deployment/containerizing",
+              "deployment/kubernetes",
+              "deployment/rootless",
+              "deployment/windows"
+            ]
+          },
+          {
+            "group": "Building",
+            "pages": [
+              "building/outputs",
+              "building/cache",
+              "building/multi-platform",
+              "building/attestations",
+              "building/annotations",
+              "building/build-reproducibility"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/security",
+              "operations/observability",
+              "operations/source-policy"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "CLI",
+            "pages": [
+              "reference/buildctl",
+              "reference/buildkitd"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "reference/buildkitd-toml",
+              "reference/llb-api"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Concurrent dependency resolution for parallel build step execution",
+    "Efficient instruction caching with import/export to registries, local directories, S3, GHA, and Azure Blob Storage",
+    "LLB (Low-Level Builder) intermediate format for Dockerfile-agnostic build definitions",
+    "Pluggable frontend architecture supporting Dockerfile, Buildpacks, and custom languages",
+    "Multiple output formats: OCI image, Docker tarball, local directory, containerd image store",
+    "Multi-platform image building with QEMU emulation support",
+    "Rootless execution without requiring root privileges",
+    "SLSA provenance and SBOM attestation generation",
+    "Distributable workers with OCI and containerd backends",
+    "OpenTelemetry tracing support"
+  ],
+  "publicApiSurface": [
+    "buildctl build",
+    "buildctl du",
+    "buildctl prune",
+    "buildctl prune-histories",
+    "buildctl debug",
+    "buildkitd",
+    "client.New()",
+    "client.Build()",
+    "client.Solve()",
+    "llb.Image()",
+    "llb.Local()",
+    "llb.Git()",
+    "llb.HTTP()",
+    "llb.Run()",
+    "llb.Copy()",
+    "llb.Merge()",
+    "llb.Diff()",
+    "--output type=image",
+    "--output type=oci",
+    "--output type=docker",
+    "--output type=local",
+    "--output type=tar",
+    "--export-cache / --import-cache",
+    "--frontend dockerfile.v0",
+    "--frontend gateway.v0"
+  ]
+}

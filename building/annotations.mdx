@@ -1,0 +1,121 @@
+---
+title: OCI image annotations
+description: Attach OCI annotations to image manifests, indexes, and their descriptors using buildctl's annotation options.
+---
+
+BuildKit supports attaching [OCI annotations](https://github.com/opencontainers/image-spec/blob/main/annotations.md) to built image manifests and indexes. Annotations attach additional metadata to a built image that may not be appropriate to store in the image content itself.
+
+## Annotations vs. image labels
+
+Annotations and image labels serve similar but distinct purposes:
+
+| | Annotations | Labels |
+|---|---|---|
+| Where stored | OCI manifest, index, or their descriptors | Image configuration object |
+| Attachment granularity | Per-manifest, per-index, per-descriptor | Image-wide only |
+| Inheritance | Not inherited by derived images | Inherited unless overridden |
+
+Annotations can be attached at almost every level of the resulting image output. Labels can only be included in the image configuration object and are inherited by images that use the annotated image as a base.
+
+## Attaching annotations
+
+Annotations are set via the `annotation.<key>=<value>` option on the `image` or `oci` (and related) exporter types.
+
+To attach a human-readable title to all manifests in a multi-platform image:
+
+```bash
+buildctl build ... \
+    --opt platform=amd64,arm64 \
+    --output "type=image,name=target,annotation.org.opencontainers.image.title=Target"
+```
+
+This adds the annotation to every platform manifest (`amd64` and `arm64`).
+
+## Annotation types
+
+Use the `annotation-<type>.<key>=<value>` syntax to control exactly which object receives the annotation.
+
+| Type | Description |
+|------|-------------|
+| `manifest` | The image manifest (default) |
+| `manifest-descriptor` | The manifest's descriptor inside the image index |
+| `index` | The image index root. Fails if the exporter does not produce an index |
+| `index-descriptor` | The OCI layout's descriptor for the index. Fails if the exporter does not produce an index |
+
+To add an annotation at the image index level, shared across all architectures:
+
+```bash
+buildctl build ... \
+    --opt platform=amd64,arm64 \
+    --output "type=image,name=target,annotation-index.org.opencontainers.image.title=Target Image"
+```
+
+## Platform-specific annotations
+
+To set different annotation values per platform, use the `annotation[<platform>].<key>=<value>` syntax. The `<platform>` value uses the same format as the `--opt platform` flag.
+
+```bash
+buildctl build ... \
+    --opt platform=amd64,arm64 \
+    --output "type=image,name=target,annotation[linux/amd64].org.opencontainers.image.url=https://example.com/amd64,annotation[linux/arm64].org.opencontainers.image.url=https://example.com/arm64"
+```
+
+## Combined type and platform syntax
+
+You can combine the type and platform qualifiers: `annotation-<type>[<platform>].<key>=<value>`.
+
+For example, to add a descriptor-level annotation only for the `linux/amd64` manifest:
+
+```bash
+buildctl build ... \
+    --opt platform=linux/amd64,linux/arm64 \
+    --output "type=image,name=target,annotation-manifest-descriptor[linux/amd64].org.opencontainers.image.title=AMD64 Image"
+```
+
+## Syntax summary
+
+| Syntax | Scope |
+|--------|-------|
+| `annotation.<key>=<value>` | All manifests (default: `manifest` type) |
+| `annotation-<type>.<key>=<value>` | Specific object type across all platforms |
+| `annotation[<platform>].<key>=<value>` | All object types for a specific platform |
+| `annotation-<type>[<platform>].<key>=<value>` | Specific object type for a specific platform |
+
+## Pre-defined OCI annotation keys
+
+The [OCI Image Spec](https://github.com/opencontainers/image-spec/blob/main/annotations.md#pre-defined-annotation-keys) defines the following well-known annotation keys under the `org.opencontainers.image.*` namespace:
+
+| Key | Description |
+|-----|-------------|
+| `org.opencontainers.image.created` | Date and time the image was built (RFC 3339) |
+| `org.opencontainers.image.authors` | Contact details of the image maintainers |
+| `org.opencontainers.image.url` | URL to find more information on the image |
+| `org.opencontainers.image.documentation` | URL to documentation for the image |
+| `org.opencontainers.image.source` | URL to the source code for the image |
+| `org.opencontainers.image.version` | Version of the packaged software |
+| `org.opencontainers.image.revision` | Source control revision identifier |
+| `org.opencontainers.image.vendor` | Name of the distributing entity |
+| `org.opencontainers.image.licenses` | License(s) under which the image is distributed (SPDX expression) |
+| `org.opencontainers.image.ref.name` | Name for a target image reference |
+| `org.opencontainers.image.title` | Human-readable title of the image |
+| `org.opencontainers.image.description` | Human-readable description of the image |
+
+## Full example
+
+Build a multi-platform image with a shared index-level title and per-platform documentation URLs:
+
+```bash
+buildctl build \
+    --frontend dockerfile.v0 \
+    --local context=. \
+    --local dockerfile=. \
+    --opt platform=linux/amd64,linux/arm64 \
+    --output "type=image,\
+name=docker.io/username/myimage:latest,\
+push=true,\
+oci-mediatypes=true,\
+annotation-index.org.opencontainers.image.title=My Application,\
+annotation-index.org.opencontainers.image.description=A multi-platform application image,\
+annotation[linux/amd64].org.opencontainers.image.documentation=https://docs.example.com/amd64,\
+annotation[linux/arm64].org.opencontainers.image.documentation=https://docs.example.com/arm64"
+```

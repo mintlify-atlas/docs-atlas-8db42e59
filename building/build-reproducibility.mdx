@@ -1,0 +1,110 @@
+---
+title: Reproducible builds
+description: Pin dependency versions and timestamps to produce bit-for-bit reproducible build outputs with BuildKit.
+---
+
+BuildKit provides two complementary mechanisms for reproducible builds: pinning source dependencies with a source policy file, and controlling timestamps with `SOURCE_DATE_EPOCH`.
+
+## Pinning dependencies with source policy
+
+Source policy lets you pin any source reference — Docker images, HTTP URLs, or other inputs — to an exact immutable identifier. This ensures every build uses the same inputs regardless of when it runs.
+
+Source policy support is available since BuildKit v0.11.
+
+```bash
+buildctl build \
+    --frontend dockerfile.v0 \
+    --local dockerfile=. \
+    --local context=. \
+    --source-policy-file policy.json
+```
+
+### policy.json format
+
+The policy file is a JSON document with a list of rules. Each rule has an `action`, a `selector` that matches an input by its identifier, and `updates` that specify what to replace it with.
+
+```json
+{
+  "rules": [
+    {
+      "action": "CONVERT",
+      "selector": {
+        "identifier": "docker-image://docker.io/library/alpine:latest"
+      },
+      "updates": {
+        "identifier": "docker-image://docker.io/library/alpine:latest@sha256:4edbd2beb5f78b1014028f4fbb99f3237d9561100b6881aabbf5acce2c4f9454"
+      }
+    },
+    {
+      "action": "CONVERT",
+      "selector": {
+        "identifier": "https://raw.githubusercontent.com/moby/buildkit/v0.10.1/README.md"
+      },
+      "updates": {
+        "attrs": {
+          "http.checksum": "sha256:6e4b94fc270e708e1068be28bd3551dc6917a4fc5a61293d51bb36e6b75c4b53"
+        }
+      }
+    }
+  ]
+}
+```
+
+Any source type is supported. How to pin a source depends on its type:
+
+- **Docker images**: pin by appending `@sha256:<digest>` to the identifier
+- **HTTP sources**: pin by setting the `http.checksum` attribute to a `sha256:` digest of the file
+
+## SOURCE_DATE_EPOCH
+
+[`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/docs/source-date-epoch/) is the standard convention for pinning build timestamps to a specific Unix epoch value.
+
+BuildKit supports `SOURCE_DATE_EPOCH` as a special build argument in the Dockerfile frontend since BuildKit v0.11. The `buildctl` CLI (v0.13+) and Docker Buildx (v0.10+) automatically propagate the `$SOURCE_DATE_EPOCH` environment variable from the client host to the build argument — no explicit `--opt` is required if the environment variable is set.
+
+### Passing SOURCE_DATE_EPOCH
+
+To pass the timestamp explicitly (e.g., from the last git commit):
+
+```bash
+buildctl build \
+    --frontend dockerfile.v0 \
+    --opt build-arg:SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct) \
+    --local context=. \
+    --local dockerfile=.
+```
+
+To define a default value inside the Dockerfile itself (used when the caller does not pass the argument):
+
+```dockerfile
+ARG SOURCE_DATE_EPOCH=1704067200
+FROM alpine
+```
+
+### What SOURCE_DATE_EPOCH affects
+
+When set, the `SOURCE_DATE_EPOCH` build argument controls the following timestamps in the build output:
+
+| Output | Field affected |
+|--------|---------------|
+| OCI Image Config | `created` timestamp |
+| OCI Image Config history | `created` timestamp in each `history` entry |
+| OCI Image Index | `org.opencontainers.image.created` annotation |
+| `local` exporter | Timestamps of exported files |
+| `tar` exporter | Timestamps of files in the tar archive |
+
+### Rewriting file timestamps inside the image
+
+To also apply the `SOURCE_DATE_EPOCH` value to the timestamps of files **inside the image layers**, set the `rewrite-timestamp=true` option on the image exporter:
+
+```bash
+buildctl build \
+    --frontend dockerfile.v0 \
+    --opt build-arg:SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct) \
+    --local context=. \
+    --local dockerfile=. \
+    --output type=image,name=docker.io/username/image,push=true,rewrite-timestamp=true
+```
+
+<Note>
+  The `rewrite-timestamp` option is available since BuildKit v0.13.
+</Note>

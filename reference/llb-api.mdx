@@ -1,0 +1,633 @@
+---
+title: LLB Go API
+description: Reference for the BuildKit LLB Go API used to programmatically construct build graphs.
+---
+
+The `client/llb` package provides the Go API for constructing LLB (Low-Level Build) graphs. LLB is BuildKit's intermediate representation: a DAG of build operations that buildkitd executes.
+
+## Import
+
+```go
+import "github.com/moby/buildkit/client/llb"
+```
+
+---
+
+## Core concept: `State`
+
+`State` is the central type of the LLB API. It represents a filesystem snapshot and all operations needed to produce it. States are **immutable** — every operation returns a new `State` linked to the previous one, forming a DAG.
+
+```go
+// State represents all operations that must be done to produce a given output.
+// States are immutable, and all operations return a new state linked to the previous one.
+type State struct { /* ... */ }
+```
+
+The graph is only evaluated after the entire state graph is marshalled and sent to buildkitd. Operations are lazy.
+
+---
+
+## Source operations
+
+Source operations create the root `State` values from which a build graph is constructed.
+
+### `llb.Image`
+
+Pull a container image from a registry.
+
+```go
+func Image(ref string, opts ...ImageOption) State
+```
+
+`ref` is a Docker image reference (e.g. `"alpine:3.18"`, `"docker.io/library/ubuntu:latest"`). If no tag is specified, `latest` is assumed.
+
+```go
+// Pull alpine:latest
+base := llb.Image("alpine:latest")
+
+// Pull a specific digest
+pinned := llb.Image("alpine@sha256:1072e499f3f655a032e88542330cf75b02e7bdf673278f701d7ba61629ee3ebe")
+```
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `llb.ResolveModeForcePull` | Always pull from the registry, ignore local cache |
+| `llb.ResolveModePreferLocal` | Prefer a locally cached image |
+| `llb.ResolveModeDefault` | Default resolution mode |
+
+---
+
+### `llb.Local`
+
+Reference a local directory from the buildctl client environment. The directory name must match a `--local name=path` argument passed to `buildctl build`.
+
+```go
+func Local(name string, opts ...LocalOption) State
+```
+
+```go
+// Reference the build context passed as --local context=.
+src := llb.Local("context")
+
+// Reference only Go source files, excluding tests
+src := llb.Local("context",
+    llb.IncludePatterns([]string{"**/*.go"}),
+    llb.ExcludePatterns([]string{"**/*_test.go"}),
+)
+```
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `llb.IncludePatterns([]string)` | Only transfer files matching these glob patterns |
+| `llb.ExcludePatterns([]string)` | Exclude files matching these glob patterns |
+| `llb.FollowPaths([]string)` | Follow symlinks for these paths |
+| `llb.SharedKeyHint(string)` | Cache hint key for the local source |
+| `llb.SessionID(string)` | Pin this local source to a specific session |
+
+---
+
+### `llb.Git`
+
+Clone a Git repository.
+
+```go
+func Git(url, fragment string, opts ...GitOption) State
+```
+
+`url` is the remote URL. `fragment` may contain `ref:subdir` to specify both a ref and a subdirectory (legacy format; prefer using `GitRef` and `GitSubDir` options).
+
+```go
+// Clone v0.11.6 tag
+repo := llb.Git("https://github.com/moby/buildkit.git", "v0.11.6")
+
+// Clone a commit hash
+repo := llb.Git("https://github.com/moby/buildkit.git", "",
+    llb.GitRef("a1b2c3d4"),
+)
+
+// SSH URL
+repo := llb.Git("git@github.com:moby/buildkit.git", "main")
+```
+
+<Note>
+By default the repository is cloned with `--depth=1` and the `.git` directory is removed. Use `llb.KeepGitDir()` to retain it.
+</Note>
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `llb.GitRef(string)` | Git ref to check out (branch, tag, or commit hash) |
+| `llb.GitSubDir(string)` | Subdirectory within the repository to use as the root |
+| `llb.KeepGitDir()` | Retain the `.git` directory after checkout |
+| `llb.GitSkipSubmodules()` | Skip initializing git submodules |
+| `llb.AuthTokenSecret(string)` | Secret name containing an HTTP auth token |
+| `llb.AuthHeaderSecret(string)` | Secret name containing an HTTP `Authorization` header value |
+| `llb.KnownSSHHosts(string)` | Known SSH host keys for SSH-based URLs |
+| `llb.MountSSHSock(string)` | SSH agent socket ID to use for authentication |
+| `llb.GitChecksum(string)` | Expected checksum of the resolved commit |
+| `llb.GitMTimeCommit()` | Set file mtime to the commit timestamp |
+
+---
+
+### `llb.HTTP`
+
+Fetch a resource over HTTP or HTTPS.
+
+```go
+func HTTP(url string, opts ...HTTPOption) State
+```
+
+```go
+// Fetch a tarball
+archive := llb.HTTP("https://example.com/archive.tar.gz",
+    llb.Checksum("sha256:abcdef..."),
+    llb.Filename("archive.tar.gz"),
+)
+```
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `llb.Checksum(digest.Digest)` | Expected checksum of the downloaded file |
+| `llb.Filename(string)` | Override the file name in the resulting state |
+| `llb.Perm(int)` | File permissions (e.g. `0644`) |
+| `llb.UID(int)` | UID for the file |
+| `llb.GID(int)` | GID for the file |
+| `llb.AuthHeaderSecret(string)` | Secret name containing an HTTP auth header |
+
+---
+
+### `llb.Scratch`
+
+Create an empty filesystem state with no files.
+
+```go
+func Scratch() State
+```
+
+```go
+// Start with an empty filesystem
+empty := llb.Scratch()
+
+// Build a minimal image from scratch
+result := llb.Scratch().File(
+    llb.Copy(binary, "/myapp", "/myapp"),
+)
+```
+
+---
+
+## State methods
+
+### `state.Run`
+
+Execute a command in a container whose root filesystem is the current state. Returns an `ExecState` from which mounts and the resulting state can be retrieved.
+
+```go
+func (s State) Run(ro ...RunOption) ExecState
+```
+
+```go
+// Run a shell command
+result := llb.Image("alpine:latest").Run(
+    llb.Shlex("apk add --no-cache git"),
+).Root()
+
+// Run with environment variables
+result := llb.Image("golang:1.21").
+    AddEnv("CGO_ENABLED", "0").
+    Run(llb.Shlex("go build -o /out/app ./cmd/app")).Root()
+```
+
+**Common `RunOption` values:**
+
+| Option | Description |
+|--------|-------------|
+| `llb.Shlex(string)` | Parse a shell command string into arguments |
+| `llb.Shlexf(format, args...)` | Format string variant of `Shlex` |
+| `llb.Args([]string)` | Explicit argument list |
+| `llb.Dir(string)` | Working directory inside the container |
+| `llb.AddEnv(key, value string)` | Set an environment variable |
+| `llb.AddMount(target, source, opts...)` | Add a filesystem mount |
+| `llb.Security(llb.SecurityModeSandbox)` | Security mode |
+| `llb.Network(llb.NetModeHost)` | Network mode |
+| `llb.ReadonlyRootFS()` | Mount the root filesystem read-only |
+| `llb.IgnoreCache` | Disable cache for this step |
+| `llb.WithCustomName(string)` | Set a display name for this step |
+
+**`ExecState` methods:**
+
+| Method | Description |
+|--------|-------------|
+| `exec.Root()` | Return the resulting root filesystem state |
+| `exec.GetMount(target string)` | Return the state of a writable mount |
+| `exec.AddMount(target, source, opts...)` | Add an additional mount |
+
+```go
+// Use AddMount to expose outputs from a build step
+goImage := llb.Image("golang:1.21")
+build := goImage.Run(llb.Shlex("go build -o /out/app ./..."))
+build.AddMount("/src", llb.Local("context"), llb.Readonly)
+output := build.AddMount("/out", llb.Scratch())
+// output is now the state of /out after the build
+```
+
+---
+
+### `state.File`
+
+Perform file system operations on the current state using a `FileAction`. Returns a new `State`.
+
+```go
+func (s State) File(a *FileAction, opts ...ConstraintsOpt) State
+```
+
+File actions can be chained:
+
+```go
+st := llb.Scratch().File(
+    llb.Mkdir("/etc/myapp", 0755).
+        Mkfile("/etc/myapp/config.toml", 0644, []byte(`key = "value"`)),
+)
+```
+
+#### `llb.Copy`
+
+Copy files from a source state into the current state.
+
+```go
+func Copy(input CopyInput, src, dest string, opts ...CopyOption) *FileAction
+```
+
+```go
+// Copy a binary from one state into another
+result := llb.Scratch().File(
+    llb.Copy(buildOutput, "/app", "/usr/local/bin/app"),
+)
+
+// Copy with glob
+result := base.File(
+    llb.Copy(src, "/src/*.go", "/app/"),
+)
+```
+
+#### `llb.Mkdir`
+
+Create a directory.
+
+```go
+func Mkdir(p string, m os.FileMode, opt ...MkdirOption) *FileAction
+```
+
+```go
+st := llb.Scratch().File(llb.Mkdir("/foo", 0755))
+
+// Create parent directories automatically
+st := llb.Scratch().File(
+    llb.Mkdir("/a/b/c", 0755, llb.WithParents(true)),
+)
+```
+
+#### `llb.Mkfile`
+
+Create a file with specified contents.
+
+```go
+func Mkfile(p string, m os.FileMode, dt []byte, opts ...MkfileOption) *FileAction
+```
+
+```go
+st := llb.Scratch().File(
+    llb.Mkfile("/hello.txt", 0644, []byte("hello world!\n")),
+)
+```
+
+#### `llb.Rm`
+
+Remove a file or directory.
+
+```go
+func Rm(p string, opts ...RmOption) *FileAction
+```
+
+```go
+st := base.File(llb.Rm("/etc/unwanted-file"))
+```
+
+#### `llb.Symlink`
+
+Create a symbolic link.
+
+```go
+func Symlink(oldpath, newpath string, opts ...SymlinkOption) *FileAction
+```
+
+```go
+st := base.File(llb.Symlink("/usr/bin/python3", "/usr/bin/python"))
+```
+
+---
+
+### `state.AddMount`
+
+`AddMount` is called on an `ExecState` (returned from `state.Run`) to add mounts to the container and capture their outputs.
+
+```go
+func (e ExecState) AddMount(target string, mountState State, opts ...MountOption) State
+```
+
+```go
+goImage := llb.Image("golang:1.21")
+run := goImage.Run(
+    llb.Shlex("go build -o /out/app ./cmd/app"),
+    llb.Dir("/src"),
+)
+// Mount the local source read-only at /src
+run.AddMount("/src", llb.Local("context"), llb.Readonly)
+// Capture the output directory
+output := run.AddMount("/out", llb.Scratch())
+```
+
+**`MountOption` values:**
+
+| Option | Description |
+|--------|-------------|
+| `llb.Readonly` | Mount the source read-only |
+| `llb.AsPersistentCacheDir(id, sharing)` | Use as a persistent cache mount across builds |
+| `llb.Tmpfs()` | Use a tmpfs for this mount |
+
+---
+
+## Merge and Diff
+
+`Merge` and `Diff` enable efficient composition of filesystem layers without redundant copies.
+
+### `llb.Merge`
+
+Overlay multiple states on top of each other. Useful with `Diff` to create independent patch states that share a common base without cache coupling.
+
+```go
+func Merge(inputs []State, opts ...ConstraintsOpt) State
+```
+
+```go
+// Create two independent patches on top of rootfs
+etcPatch := llb.Diff(rootfs, etcState)
+binPatch  := llb.Diff(rootfs, binState)
+
+// Merge the patches onto the base
+result := llb.Merge([]llb.State{rootfs, etcPatch, binPatch})
+```
+
+<Note>
+`Merge` skips any `Scratch()` inputs automatically.
+</Note>
+
+### `llb.Diff`
+
+Compute the diff between a lower and upper state. The result contains only the changes made in `upper` relative to `lower`.
+
+```go
+func Diff(lower, upper State, opts ...ConstraintsOpt) State
+```
+
+```go
+// Start from a base image
+rootfs := llb.Image("debian:bookworm-slim")
+
+// Install a package (produces a state containing the full filesystem)
+withGit := rootfs.Run(llb.Shlex("apt-get install -y git")).Root()
+
+// Extract only the changes introduced by the apt-get step
+gitPatch := llb.Diff(rootfs, withGit)
+```
+
+---
+
+## Marshaling and solving
+
+### `state.Marshal`
+
+Convert the state graph into an `llb.Definition` (the wire format sent to buildkitd).
+
+```go
+func (s State) Marshal(ctx context.Context, co ...ConstraintsOpt) (*Definition, error)
+```
+
+```go
+ctx := context.Background()
+
+st := llb.Image("alpine:latest").Run(llb.Shlex("echo hello")).Root()
+
+def, err := st.Marshal(ctx, llb.LinuxAmd64)
+if err != nil {
+    return err
+}
+```
+
+**Platform constraints:**
+
+| Constant | Platform |
+|----------|----------|
+| `llb.LinuxAmd64` | `linux/amd64` |
+| `llb.LinuxArm64` | `linux/arm64` |
+| `llb.LinuxArm` | `linux/arm/v7` |
+| `llb.Darwin` | `darwin/amd64` |
+
+### `client.Solve`
+
+Send a marshaled definition to buildkitd for execution.
+
+```go
+func (c *Client) Solve(
+    ctx context.Context,
+    def *llb.Definition,
+    opt SolveOpt,
+    statusChan chan *SolveStatus,
+) (*SolveResponse, error)
+```
+
+`def` must be `nil` when using a frontend (set `opt.Frontend` instead).
+
+**`SolveOpt` fields:**
+
+```go
+type SolveOpt struct {
+    Exports             []ExportEntry
+    LocalMounts         map[string]fsutil.FS
+    OCIStores           map[string]content.Store
+    Frontend            string
+    FrontendAttrs       map[string]string
+    FrontendInputs      map[string]llb.State
+    CacheExports        []CacheOptionsEntry
+    CacheImports        []CacheOptionsEntry
+    Session             []session.Attachable
+    AllowedEntitlements []string
+    SourcePolicy        *spb.Policy
+}
+```
+
+---
+
+## Complete examples
+
+### Build a Go binary and export it
+
+This example uses the LLB API directly to compile a Go binary and write it to a local directory. It mirrors the pattern used in the BuildKit example programs.
+
+```go
+package main
+
+import (
+    "context"
+    "os"
+
+    "github.com/moby/buildkit/client"
+    "github.com/moby/buildkit/client/llb"
+    "github.com/tonistiigi/fsutil"
+)
+
+func buildGoApp(ctx context.Context, c *client.Client) error {
+    // Use the golang image as the build environment
+    goImage := llb.Image("golang:1.21-alpine")
+
+    // Source from local directory
+    src := llb.Local("context",
+        llb.IncludePatterns([]string{"**/*.go", "go.mod", "go.sum"}),
+    )
+
+    // Run the build
+    build := goImage.Run(
+        llb.Shlex("go build -o /out/app ./cmd/app"),
+        llb.Dir("/src"),
+        llb.AddEnv("CGO_ENABLED", "0"),
+        llb.AddEnv("GOOS", "linux"),
+    )
+    build.AddMount("/src", src, llb.Readonly)
+    output := build.AddMount("/out", llb.Scratch())
+
+    // Marshal the graph
+    def, err := output.Marshal(ctx, llb.LinuxAmd64)
+    if err != nil {
+        return err
+    }
+
+    // Solve: export result to local directory ./bin
+    _, err = c.Solve(ctx, def, client.SolveOpt{
+        Exports: []client.ExportEntry{
+            {
+                Type:      client.ExporterLocal,
+                OutputDir: "./bin",
+            },
+        },
+        LocalMounts: map[string]fsutil.FS{
+            "context": os.DirFS("."),
+        },
+    }, nil)
+    return err
+}
+```
+
+### Layer composition with Merge and Diff
+
+```go
+package main
+
+import (
+    "context"
+    "os"
+
+    "github.com/moby/buildkit/client"
+    "github.com/moby/buildkit/client/llb"
+)
+
+func composedImage(ctx context.Context, c *client.Client) error {
+    // Start from a minimal base
+    base := llb.Image("debian:bookworm-slim")
+
+    // Two independent software installations
+    withCurl := base.Run(llb.Shlex("apt-get update && apt-get install -y curl")).Root()
+    withGit  := base.Run(llb.Shlex("apt-get update && apt-get install -y git")).Root()
+
+    // Extract only the diffs
+    curlDiff := llb.Diff(base, withCurl)
+    gitDiff  := llb.Diff(base, withGit)
+
+    // Merge both patches onto the base
+    result := llb.Merge([]llb.State{base, curlDiff, gitDiff})
+
+    def, err := result.Marshal(ctx, llb.LinuxAmd64)
+    if err != nil {
+        return err
+    }
+
+    _, err = c.Solve(ctx, def, client.SolveOpt{
+        Exports: []client.ExportEntry{
+            {
+                Type:  client.ExporterOCI,
+                Attrs: map[string]string{"name": "myimage:latest"},
+            },
+        },
+    }, nil)
+    return err
+}
+```
+
+### Copy files between states (gobuild pattern)
+
+The following pattern (from `examples/gobuild/main.go`) shows how to use `Run` with mounts to copy files between states without a dedicated `Copy` operation, by running `cp` inside an Alpine container:
+
+```go
+// copy copies files between 2 states using cp
+func copy(src llb.State, srcPath string, dest llb.State, destPath string) llb.State {
+    cpImage := llb.Image("docker.io/library/alpine@sha256:1072e499f3f655a032e88542330cf75b02e7bdf673278f701d7ba61629ee3ebe")
+    cp := cpImage.Run(llb.Shlexf("cp -a /src%s /dest%s", srcPath, destPath))
+    cp.AddMount("/src", src, llb.Readonly)
+    return cp.AddMount("/dest", dest)
+}
+
+// Assemble multiple binaries into a scratch image
+sc := llb.Scratch().
+    With(copyAll(buildctl, "/")).
+    With(copyAll(containerd, "/"))
+
+dt, err := sc.Marshal(llb.LinuxAmd64)
+if err != nil {
+    panic(err)
+}
+llb.WriteTo(dt, os.Stdout)
+```
+
+### Marshaling and writing LLB to stdout
+
+```go
+st := llb.Image("alpine:latest").
+    Run(llb.Shlex("apk add --no-cache git")).
+    Root()
+
+def, err := st.Marshal(context.TODO(), llb.LinuxAmd64)
+if err != nil {
+    panic(err)
+}
+
+// Write the binary LLB definition to stdout
+// (pipe to: buildctl debug dump-llb)
+if err := llb.WriteTo(def, os.Stdout); err != nil {
+    panic(err)
+}
+```
+
+<Tip>
+Pipe the output to `buildctl debug dump-llb` to inspect the LLB definition in human-readable form:
+
+```bash
+go run ./main.go | buildctl debug dump-llb
+go run ./main.go | buildctl debug dump-llb --dot | dot -Tpng > graph.png
+```
+</Tip>

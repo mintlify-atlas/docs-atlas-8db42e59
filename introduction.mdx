@@ -1,0 +1,141 @@
+---
+title: 'Introduction to BuildKit'
+description: 'BuildKit is a toolkit for converting source code to build artifacts in an efficient, expressive, and repeatable manner.'
+---
+
+BuildKit is a toolkit for converting source code to build artifacts in an efficient, expressive, and repeatable manner. It is the build engine that powers `docker build` and Docker Buildx, and is also available as a standalone daemon for advanced use cases.
+
+<Note>
+  `docker build` [uses Buildx and BuildKit by default](https://docs.docker.com/build/architecture/) since Docker Engine 23.0. You don't need to use the standalone BuildKit unless you want access to its full feature set directly.
+</Note>
+
+## Key features
+
+<Columns cols={2}>
+  <Card title="Concurrent dependency resolution" icon="network-wired">
+    Build steps that don't depend on each other run in parallel automatically, reducing total build time.
+  </Card>
+  <Card title="Efficient instruction caching" icon="bolt">
+    Granular, content-addressed caching means only changed layers are rebuilt. Cache can be imported and exported across machines.
+  </Card>
+  <Card title="Extendable frontend formats" icon="plug">
+    BuildKit supports pluggable frontends via LLB. Dockerfile is the default, but any language can be compiled to LLB and used as a frontend.
+  </Card>
+  <Card title="Multiple output formats" icon="box">
+    Export builds as OCI tarballs, Docker tarballs, local directories, pushed registry images, or directly into containerd's image store.
+  </Card>
+  <Card title="Rootless mode" icon="shield">
+    Run BuildKit without root privileges. The `moby/buildkit:rootless` image and `rootlesskit` support execution as an unprivileged user.
+  </Card>
+  <Card title="Build cache import/export" icon="arrow-right-arrow-left">
+    Export cache to a registry, local directory, GitHub Actions cache, S3, or Azure Blob Storage. Import it on any machine to warm the cache.
+  </Card>
+  <Card title="Distributable workers" icon="server">
+    Split build work across multiple BuildKit daemon instances with load balancing and consistent hashing.
+  </Card>
+  <Card title="Automatic garbage collection" icon="trash">
+    BuildKit manages its own build cache with configurable garbage collection policies to keep disk usage under control.
+  </Card>
+</Columns>
+
+## How BuildKit relates to Docker
+
+BuildKit is the underlying build engine used by both `docker build` and `docker buildx`. Since Docker Engine 23.0, BuildKit is enabled by default for all `docker build` invocations.
+
+The standalone BuildKit (this project) gives you direct access to the `buildkitd` daemon and `buildctl` client without going through the Docker CLI. This is useful when you want to:
+
+- Integrate BuildKit into non-Docker toolchains
+- Use advanced cache export/import options not exposed by the Docker CLI
+- Run BuildKit as a service (for example, in a Kubernetes cluster)
+- Use custom frontends or LLB directly
+
+## Architecture overview
+
+BuildKit is composed of two binaries:
+
+<Columns cols={2}>
+  <Card title="buildkitd" icon="circle-play">
+    The long-running daemon that executes builds. It exposes a gRPC API over a Unix socket (`/run/buildkit/buildkitd.sock`) or TCP. The daemon is currently available on Linux and Windows.
+  </Card>
+  <Card title="buildctl" icon="terminal">
+    The command-line client used to communicate with `buildkitd`. It sends build requests and streams progress output. Available on Linux, macOS, and Windows.
+  </Card>
+</Columns>
+
+The daemon supports two worker backends:
+
+- **OCI (runc)** — the default worker, uses `runc` or `crun` to execute build steps as OCI containers.
+- **containerd** — uses `containerd` as the executor; required when exporting directly to the containerd image store.
+
+Builds are described using **LLB** (Low-Level Build definition), a binary intermediate format marshaled as Protobuf messages. LLB is to Dockerfile what LLVM IR is to C — frontends compile high-level build definitions down to LLB, which BuildKit then solves and executes.
+
+```mermaid
+flowchart LR
+    A[Frontend\ne.g. Dockerfile] -->|compiles to| B[LLB]
+    B --> C[buildkitd daemon]
+    C --> D{Worker}
+    D -->|OCI| E[runc / crun]
+    D -->|containerd| F[containerd]
+    E --> G[Output]
+    F --> G
+```
+
+## LLB frontends
+
+Frontends are components that run inside BuildKit and convert any build definition to LLB. The built-in `dockerfile.v0` frontend handles standard Dockerfiles. The `gateway.v0` frontend allows using any OCI image as a frontend, enabling community-built languages.
+
+Examples of frontends implemented on top of LLB:
+
+- **Dockerfile** (built-in)
+- [Buildpacks](https://github.com/tonistiigi/buildkit-pack)
+- [Earthfile (Earthly)](https://github.com/earthly/earthly)
+- [HLB](https://github.com/openllb/hlb)
+- [Nix](https://github.com/reproducible-containers/buildkit-nix)
+- [envd (starlark)](https://github.com/tensorchord/envd/)
+- [Blubber](https://gitlab.wikimedia.org/repos/releng/blubber)
+- [DALEC](https://github.com/project-dalec/dalec)
+- [Cargo Wharf (Rust)](https://github.com/denzp/cargo-wharf)
+
+## Projects using BuildKit
+
+BuildKit is used by many open-source projects and commercial platforms:
+
+<Columns cols={2}>
+  <Card title="Moby & Docker" icon="docker" href="https://github.com/moby/moby/pull/37151">
+    The original adopter. Powers `docker build` and `docker buildx`.
+  </Card>
+  <Card title="Dagger" icon="circle-nodes" href="https://dagger.io">
+    Portable CI/CD pipelines using BuildKit as the execution engine.
+  </Card>
+  <Card title="Earthly" icon="leaf" href="https://github.com/earthly/earthly">
+    A build automation tool with a Makefile-like syntax compiled to LLB.
+  </Card>
+  <Card title="Tekton Pipelines" icon="list-check" href="https://github.com/tektoncd/catalog">
+    Kubernetes-native CI/CD pipelines.
+  </Card>
+  <Card title="Gitpod" icon="code" href="https://github.com/gitpod-io/gitpod">
+    Cloud development environments built with BuildKit.
+  </Card>
+  <Card title="Depot" icon="warehouse" href="https://depot.dev">
+    Remote container build acceleration service.
+  </Card>
+  <Card title="Namespace" icon="server" href="https://namespace.so">
+    Fast, remote container builds.
+  </Card>
+  <Card title="img" icon="image" href="https://github.com/genuinetools/img">
+    Standalone, daemon-less, rootless image building tool.
+  </Card>
+</Columns>
+
+Other adopters include [OpenFaaS Cloud](https://github.com/openfaas/openfaas-cloud), [PouchContainer](https://github.com/alibaba/pouch), [Okteto Cloud](https://okteto.com/), [envd](https://github.com/tensorchord/envd/), [Unikraft](https://unikraft.org), [DevZero](https://devzero.io), [Rio](https://github.com/rancher/rio), [kim](https://github.com/rancher/kim), and [vab](https://github.com/stellarproject/vab).
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Start the daemon and run your first build with `buildctl` in minutes.
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Install BuildKit on Linux, macOS, or Windows.
+  </Card>
+</Columns>

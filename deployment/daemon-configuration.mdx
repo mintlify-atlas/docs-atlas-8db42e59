@@ -1,0 +1,472 @@
+---
+title: Daemon Configuration
+description: Configure the buildkitd daemon using the buildkitd.toml configuration file, TCP exposure with TLS/mTLS, and systemd socket activation.
+---
+
+The `buildkitd` daemon can be configured via a TOML configuration file. The file path differs depending on whether you are running in rootful or rootless mode.
+
+<CardGroup cols={2}>
+  <Card title="Rootful" icon="shield">
+    `/etc/buildkit/buildkitd.toml`
+  </Card>
+  <Card title="Rootless" icon="user">
+    `~/.config/buildkit/buildkitd.toml`
+  </Card>
+</CardGroup>
+
+## Global settings
+
+The top-level settings control overall daemon behavior.
+
+```toml
+# debug enables additional debug logging
+debug = true
+# trace enables additional trace logging (very verbose, with potential performance impacts)
+trace = true
+# root is where all buildkit state is stored.
+root = "/var/lib/buildkit"
+# insecure-entitlements allows insecure entitlements, disabled by default.
+insecure-entitlements = [ "network.host", "security.insecure", "device" ]
+# provenanceEnvDir is the directory where extra config is loaded that is added
+# to the provenance of builds.
+provenanceEnvDir = "/etc/buildkit/provenance.d"
+```
+
+| Setting | Default | Description |
+|---|---|---|
+| `debug` | `false` | Enable additional debug logging |
+| `trace` | `false` | Enable trace logging (very verbose, may impact performance) |
+| `root` | `/var/lib/buildkit` | Directory where all BuildKit state is stored |
+| `insecure-entitlements` | `[]` | Allow insecure entitlements: `network.host`, `security.insecure`, `device` |
+| `provenanceEnvDir` | — | Directory with extra config added to provenance of builds |
+
+## Configuration sections
+
+<AccordionGroup>
+  <Accordion title="[log] — Log format">
+
+    Controls the log output format for the daemon.
+
+    ```toml
+    [log]
+      # log formatter: json or text
+      format = "text"
+    ```
+
+    Set `format = "json"` for structured logging suitable for log aggregation systems.
+
+  </Accordion>
+
+  <Accordion title="[dns] — DNS settings for build containers">
+
+    Configures the DNS resolver used inside build containers.
+
+    ```toml
+    [dns]
+      nameservers = ["1.1.1.1", "8.8.8.8"]
+      options = ["edns0"]
+      searchDomains = ["example.com"]
+    ```
+
+    | Setting | Description |
+    |---|---|
+    | `nameservers` | List of DNS nameserver IP addresses |
+    | `options` | DNS resolver options (e.g. `edns0`) |
+    | `searchDomains` | DNS search domains appended to unqualified hostnames |
+
+  </Accordion>
+
+  <Accordion title="[grpc] — gRPC listener and TLS">
+
+    Configures the gRPC listener address and optional TLS for secure communication.
+
+    ```toml
+    [grpc]
+      address = [ "tcp://0.0.0.0:1234" ]
+      # debugAddress is address for attaching go profiles and debuggers.
+      debugAddress = "0.0.0.0:6060"
+      uid = 0
+      gid = 0
+      [grpc.tls]
+        cert = "/etc/buildkit/tls.crt"
+        key = "/etc/buildkit/tls.key"
+        ca = "/etc/buildkit/tlsca.crt"
+    ```
+
+    The `[grpc.tls]` subsection enables TLS on the listener. When `ca` is set, mutual TLS (mTLS) is enforced — the daemon requires clients to present a certificate signed by the specified CA.
+
+  </Accordion>
+
+  <Accordion title="[otel] — OpenTelemetry">
+
+    Configures the OpenTelemetry collector socket path for tracing.
+
+    ```toml
+    [otel]
+      # OTEL collector trace socket path
+      socketPath = "/run/buildkit/otel-grpc.sock"
+    ```
+
+    BuildKit supports OpenTelemetry for the buildkitd gRPC API and `buildctl` commands. You can also set `JAEGER_TRACE` environment variable to send traces to a Jaeger collector:
+
+    ```bash
+    export JAEGER_TRACE=0.0.0.0:6831
+    ```
+
+  </Accordion>
+
+  <Accordion title="[history] — Build history">
+
+    Controls the build history API that stores information about completed builds.
+
+    ```toml
+    [history]
+      # maxAge is the maximum age of history entries to keep, in seconds.
+      maxAge = 172800
+      # maxEntries is the maximum number of history entries to keep.
+      maxEntries = 50
+    ```
+
+    | Setting | Default | Description |
+    |---|---|---|
+    | `maxAge` | — | Maximum age in seconds for history entries (172800 = 48h) |
+    | `maxEntries` | — | Maximum number of history entries to retain |
+
+  </Accordion>
+
+  <Accordion title="[worker.oci] — OCI (runc) worker">
+
+    Configures the OCI worker backend, which uses `runc` or `crun` to execute build steps.
+
+    ```toml
+    [worker.oci]
+      enabled = true
+      # platforms is manually configured platforms, detected automatically if unset.
+      platforms = [ "linux/amd64", "linux/arm64" ]
+      snapshotter = "auto" # overlayfs or native, default value is "auto".
+      rootless = false # see docs/rootless.md for the details on rootless mode.
+      # Whether run subprocesses in main pid namespace or not, this is useful for
+      # running rootless buildkit inside a container.
+      noProcessSandbox = false
+      # gc enables/disables garbage collection
+      gc = true
+      reservedSpace = "30%"
+      maxUsedSpace = "60%"
+      minFreeSpace = "20GB"
+      # alternate OCI worker binary name (example 'crun'), by default either
+      # buildkit-runc or runc binary is used
+      binary = ""
+      # name of the apparmor profile that should be used to constrain build containers.
+      apparmor-profile = ""
+      # limit the number of parallel build steps that can run at the same time
+      max-parallelism = 4
+      # maintain a pool of reusable CNI network namespaces
+      cniPoolSize = 16
+
+      [worker.oci.labels]
+        "foo" = "bar"
+
+      [[worker.oci.gcpolicy]]
+        reservedSpace = "512MB"
+        maxUsedSpace = "1GB"
+        minFreeSpace = "10GB"
+        keepDuration = "48h"
+        filters = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+      [[worker.oci.gcpolicy]]
+        all = true
+        reservedSpace = 1024000000
+    ```
+
+    **Disk space parameters** can be an integer number of bytes (e.g. `512000000`), a string with a unit (e.g. `"512MB"`), or a percentage of total disk space (e.g. `"10%"`).
+
+    | Setting | Description |
+    |---|---|
+    | `reservedSpace` | Minimum disk space guaranteed to be retained; usage below this is never reclaimed |
+    | `maxUsedSpace` | Maximum disk space that may be used; excess is reclaimed during GC |
+    | `minFreeSpace` | Target amount of free disk space the GC attempts to maintain |
+    | `max-parallelism` | Maximum number of parallel build steps |
+    | `cniPoolSize` | Size of the reusable CNI network namespace pool |
+    | `noProcessSandbox` | Run subprocesses in main PID namespace (useful for rootless in containers) |
+
+  </Accordion>
+
+  <Accordion title="[worker.containerd] — containerd worker">
+
+    Configures the containerd worker backend.
+
+    ```toml
+    [worker.containerd]
+      address = "/run/containerd/containerd.sock"
+      enabled = true
+      platforms = [ "linux/amd64", "linux/arm64" ]
+      namespace = "buildkit"
+      gc = true
+      reservedSpace = "30%"
+      maxUsedSpace = "60%"
+      minFreeSpace = "20GB"
+      max-parallelism = 4
+      cniPoolSize = 16
+      defaultCgroupParent = "buildkit"
+
+      [worker.containerd.labels]
+        "foo" = "bar"
+
+      [worker.containerd.runtime]
+        name = "io.containerd.runc.v2"
+        path = "/path/to/containerd/runc/shim"
+        options = { BinaryName = "runc" }
+
+      [[worker.containerd.gcpolicy]]
+        reservedSpace = 512000000
+        keepDuration = 172800
+        filters = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+      [[worker.containerd.gcpolicy]]
+        all = true
+        reservedSpace = 1024000000
+    ```
+
+    To change the containerd namespace used by BuildKit, set `worker.containerd.namespace`. To switch to the containerd worker at runtime:
+
+    ```bash
+    buildkitd --oci-worker=false --containerd-worker=true
+    ```
+
+    To view images stored by the containerd worker:
+
+    ```bash
+    ctr --namespace=buildkit images ls
+    ```
+
+  </Accordion>
+
+  <Accordion title="[registry] — Registry mirrors and TLS">
+
+    Configures per-registry settings including mirrors, insecure access, and custom TLS certificates.
+
+    ```toml
+    [registry."docker.io"]
+      # mirror configuration to handle path in case a mirror registry requires a /project path
+      mirrors = ["yourmirror.local:5000", "core.harbor.domain/proxy.docker.io"]
+      # Use plain HTTP to connect to the mirrors.
+      http = true
+      # Use HTTPS with self-signed certificates. Do not enable this together with `http`.
+      insecure = true
+      # CA certificate for token provider (needed when using token auth with self-signed certs)
+      ca = ["/etc/config/myca.pem"]
+      [[registry."docker.io".keypair]]
+        key = "/etc/config/key.pem"
+        cert = "/etc/config/cert.pem"
+
+    # Mirror can also be configured as a standalone registry entry
+    [registry."yourmirror.local:5000"]
+      http = true
+    ```
+
+    <Warning>
+      Do not enable `http = true` and `insecure = true` at the same time. Use `http` for plain HTTP registries and `insecure` for HTTPS registries with self-signed certificates.
+    </Warning>
+
+    If you use token auth with self-signed certificates, `buildctl` also needs to trust the token provider CA, because `buildctl` pulls tokens directly without the daemon process.
+
+  </Accordion>
+
+  <Accordion title="[frontend] — Frontend control">
+
+    Enables or disables built-in frontends, and restricts which repositories are allowed as gateway sources.
+
+    ```toml
+    [frontend."dockerfile.v0"]
+      enabled = true
+
+    [frontend."gateway.v0"]
+      enabled = true
+      # If allowedRepositories is empty, all gateway sources are allowed.
+      # Otherwise, only the listed repositories are allowed as a gateway source.
+      # NOTE: Only the repository name (without tag) is compared.
+      allowedRepositories = []
+    ```
+
+    Setting `allowedRepositories` on `gateway.v0` is a security measure that restricts which OCI images can be used as build frontends. For example:
+
+    ```toml
+    [frontend."gateway.v0"]
+      enabled = true
+      allowedRepositories = [ "docker-registry.wikimedia.org/repos/releng/blubber/buildkit" ]
+    ```
+
+  </Accordion>
+</AccordionGroup>
+
+## Exposing BuildKit as a TCP service
+
+By default, `buildkitd` listens on the Unix socket `/run/buildkit/buildkitd.sock`. You can additionally expose it over TCP.
+
+<Warning>
+  It is highly recommended to configure TLS certificates for both the daemon and client (mTLS). Enabling TCP without mTLS is dangerous because executor containers (Dockerfile `RUN` containers) can call the BuildKit API as well.
+</Warning>
+
+**Starting the daemon with TLS:**
+
+```bash
+buildkitd \
+  --addr tcp://0.0.0.0:1234 \
+  --tlscacert /path/to/ca.pem \
+  --tlscert /path/to/cert.pem \
+  --tlskey /path/to/key.pem
+```
+
+**Connecting the client:**
+
+```bash
+buildctl \
+  --addr tcp://example.com:1234 \
+  --tlscacert /path/to/ca.pem \
+  --tlscert /path/to/clientcert.pem \
+  --tlskey /path/to/clientkey.pem \
+  build ...
+```
+
+Alternatively, configure the TCP listener in `buildkitd.toml`:
+
+```toml
+[grpc]
+  address = [ "tcp://0.0.0.0:1234" ]
+  [grpc.tls]
+    cert = "/etc/buildkit/tls.crt"
+    key = "/etc/buildkit/tls.key"
+    ca = "/etc/buildkit/tlsca.crt"
+```
+
+### Load balancing
+
+`buildctl build` can be called against randomly load-balanced `buildkitd` daemons. For client-side load balancing without a registry-side cache, see [consistent hashing](/deployment/kubernetes#consistent-hashing).
+
+## Systemd socket activation
+
+On systemd-based systems, you can communicate with the daemon via [systemd socket activation](http://0pointer.de/blog/projects/socket-activation.html):
+
+```bash
+buildkitd --addr fd://
+```
+
+Example unit files for using systemd socket activation with BuildKit are available in the [`examples/systemd`](https://github.com/moby/buildkit/tree/master/examples/systemd) directory of the BuildKit repository.
+
+## Complete example configuration
+
+The following is a complete `buildkitd.toml` showing all major options:
+
+```toml
+# debug enables additional debug logging
+debug = true
+# trace enables additional trace logging (very verbose, with potential performance impacts)
+trace = true
+# root is where all buildkit state is stored.
+root = "/var/lib/buildkit"
+# insecure-entitlements allows insecure entitlements, disabled by default.
+insecure-entitlements = [ "network.host", "security.insecure", "device" ]
+provenanceEnvDir = "/etc/buildkit/provenance.d"
+
+[log]
+  format = "text"
+
+[dns]
+  nameservers = ["1.1.1.1", "8.8.8.8"]
+  options = ["edns0"]
+  searchDomains = ["example.com"]
+
+[grpc]
+  address = [ "tcp://0.0.0.0:1234" ]
+  debugAddress = "0.0.0.0:6060"
+  uid = 0
+  gid = 0
+  [grpc.tls]
+    cert = "/etc/buildkit/tls.crt"
+    key = "/etc/buildkit/tls.key"
+    ca = "/etc/buildkit/tlsca.crt"
+
+[otel]
+  socketPath = "/run/buildkit/otel-grpc.sock"
+
+[history]
+  maxAge = 172800
+  maxEntries = 50
+
+[worker.oci]
+  enabled = true
+  platforms = [ "linux/amd64", "linux/arm64" ]
+  snapshotter = "auto"
+  rootless = false
+  noProcessSandbox = false
+  gc = true
+  reservedSpace = "30%"
+  maxUsedSpace = "60%"
+  minFreeSpace = "20GB"
+  binary = ""
+  apparmor-profile = ""
+  max-parallelism = 4
+  cniPoolSize = 16
+
+  [worker.oci.labels]
+    "foo" = "bar"
+
+  [[worker.oci.gcpolicy]]
+    reservedSpace = "512MB"
+    maxUsedSpace = "1GB"
+    minFreeSpace = "10GB"
+    keepDuration = "48h"
+    filters = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+  [[worker.oci.gcpolicy]]
+    all = true
+    reservedSpace = 1024000000
+
+[worker.containerd]
+  address = "/run/containerd/containerd.sock"
+  enabled = true
+  platforms = [ "linux/amd64", "linux/arm64" ]
+  namespace = "buildkit"
+  gc = true
+  reservedSpace = "30%"
+  maxUsedSpace = "60%"
+  minFreeSpace = "20GB"
+  max-parallelism = 4
+  cniPoolSize = 16
+  defaultCgroupParent = "buildkit"
+
+  [worker.containerd.labels]
+    "foo" = "bar"
+
+  [worker.containerd.runtime]
+    name = "io.containerd.runc.v2"
+    path = "/path/to/containerd/runc/shim"
+    options = { BinaryName = "runc" }
+
+  [[worker.containerd.gcpolicy]]
+    reservedSpace = 512000000
+    keepDuration = 172800
+    filters = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+  [[worker.containerd.gcpolicy]]
+    all = true
+    reservedSpace = 1024000000
+
+[registry."docker.io"]
+  mirrors = ["yourmirror.local:5000", "core.harbor.domain/proxy.docker.io"]
+  http = true
+  insecure = true
+  ca = ["/etc/config/myca.pem"]
+  [[registry."docker.io".keypair]]
+    key = "/etc/config/key.pem"
+    cert = "/etc/config/cert.pem"
+
+[registry."yourmirror.local:5000"]
+  http = true
+
+[frontend."dockerfile.v0"]
+  enabled = true
+
+[frontend."gateway.v0"]
+  enabled = true
+  allowedRepositories = []
+
+[system]
+  platformsCacheMaxAge = "1h"
+```

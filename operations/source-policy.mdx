@@ -1,0 +1,202 @@
+---
+title: "Source policy"
+description: "Pin build dependencies to exact digests or checksums using BuildKit source policies for reproducible builds."
+---
+
+## What is source policy?
+
+Source policy is a mechanism that lets you intercept and rewrite the sources a build resolves at runtime — before BuildKit fetches them. Instead of relying on a mutable tag like `alpine:latest` resolving to different content over time, you can supply a policy file that converts every reference to a pinned, immutable digest.
+
+This is particularly useful for:
+
+- **Reproducible builds** — ensuring the same image is used across every build invocation.
+- **Supply-chain security** — preventing a tag from being silently updated to a different image.
+- **Air-gapped environments** — redirecting references to a local registry or mirror.
+
+## The `--source-policy-file` flag
+
+Pass a policy file to `buildctl build` with `--source-policy-file`:
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --local dockerfile=. \
+  --local context=. \
+  --source-policy-file policy.json
+```
+
+Source policy support requires BuildKit v0.11 or later.
+
+## Policy file format
+
+A policy file is a JSON document with a `rules` array. Each rule describes:
+
+1. An **action** — what to do when the rule matches.
+2. A **selector** — which source identifier to match.
+3. An **updates** object — how to rewrite the source (for `CONVERT` rules).
+
+```json
+{
+  "rules": [
+    {
+      "action": "CONVERT",
+      "selector": {
+        "identifier": "docker-image://docker.io/library/alpine:latest"
+      },
+      "updates": {
+        "identifier": "docker-image://docker.io/library/alpine:latest@sha256:4edbd2beb5f78b1014028f4fbb99f3237d9561100b6881aabbf5acce2c4f9454"
+      }
+    }
+  ]
+}
+```
+
+## Rule structure
+
+Each rule object has three fields:
+
+<AccordionGroup>
+  <Accordion title="action">
+    What BuildKit does when a source matches this rule.
+
+    | Value     | Behavior                                                             |
+    |-----------|----------------------------------------------------------------------|
+    | `ALLOW`   | Explicitly allows the source (last matching ALLOW/DENY rule wins).   |
+    | `DENY`    | Rejects the source; the build fails with an error.                   |
+    | `CONVERT` | Rewrites the source identifier and/or attributes before fetching.    |
+
+    For Allow/Deny rules, evaluation continues and the **last matching rule wins**. For example, `ALLOW foo` followed by `DENY foo` results in a denial.
+
+    `CONVERT` rules short-circuit: once a rule mutates the source, the policy is re-evaluated from the beginning against the new identifier (up to a maximum of 20 iterations).
+  </Accordion>
+
+  <Accordion title="selector">
+    Identifies which sources the rule applies to. The `identifier` field is a
+    fully-qualified source reference including the scheme prefix.
+
+    Supported source type prefixes:
+
+    | Prefix           | Source type         |
+    |------------------|---------------------|
+    | `docker-image://`| Container image     |
+    | `https://`       | HTTP/HTTPS resource |
+    | `git://`         | Git repository      |
+
+    The `selector` also supports a `match_type` field to control how the
+    identifier is compared:
+
+    | `match_type` | Behavior                                                          |
+    |--------------|-------------------------------------------------------------------|
+    | `WILDCARD`   | Default. Exact match first, then wildcard glob fallback.          |
+    | `EXACT`      | Literal string match only.                                        |
+    | `REGEX`      | Regular expression. Capture groups can be used in the destination.|
+
+    Attribute constraints (`constraints`) can further narrow the match by
+    inspecting source-level attributes using `EQUAL`, `NOTEQUAL`, or `MATCHES`
+    conditions.
+  </Accordion>
+
+  <Accordion title="updates">
+    Describes how to rewrite the source when the rule action is `CONVERT`.
+
+    - **`identifier`** — the new source reference to use instead of the
+      matched one. If empty, the selector's identifier is used as the
+      destination.
+    - **`attrs`** — a map of key/value pairs to set on the source operation.
+      Used to inject attributes such as an HTTP checksum without changing the
+      URL.
+  </Accordion>
+</AccordionGroup>
+
+## Pinning a container image digest
+
+Replace a mutable image tag with a pinned digest:
+
+```json
+{
+  "rules": [
+    {
+      "action": "CONVERT",
+      "selector": {
+        "identifier": "docker-image://docker.io/library/alpine:latest"
+      },
+      "updates": {
+        "identifier": "docker-image://docker.io/library/alpine:latest@sha256:4edbd2beb5f78b1014028f4fbb99f3237d9561100b6881aabbf5acce2c4f9454"
+      }
+    }
+  ]
+}
+```
+
+Any `FROM alpine:latest` in the Dockerfile is transparently resolved to that exact digest.
+
+## Pinning an HTTP source with a checksum
+
+For `ADD` instructions that fetch an HTTP URL, pin both the URL and its expected checksum using the `attrs` field:
+
+```json
+{
+  "rules": [
+    {
+      "action": "CONVERT",
+      "selector": {
+        "identifier": "https://raw.githubusercontent.com/moby/buildkit/v0.10.1/README.md"
+      },
+      "updates": {
+        "attrs": {
+          "http.checksum": "sha256:6e4b94fc270e708e1068be28bd3551dc6917a4fc5a61293d51bb36e6b75c4b53"
+        }
+      }
+    }
+  ]
+}
+```
+
+If the downloaded content does not match the checksum, the build fails.
+
+## Combined policy file example
+
+The following `policy.json` pins both an image and an HTTP source, mirroring the example from the BuildKit build-reproducibility documentation:
+
+```json
+{
+  "rules": [
+    {
+      "action": "CONVERT",
+      "selector": {
+        "identifier": "docker-image://docker.io/library/alpine:latest"
+      },
+      "updates": {
+        "identifier": "docker-image://docker.io/library/alpine:latest@sha256:4edbd2beb5f78b1014028f4fbb99f3237d9561100b6881aabbf5acce2c4f9454"
+      }
+    },
+    {
+      "action": "CONVERT",
+      "selector": {
+        "identifier": "https://raw.githubusercontent.com/moby/buildkit/v0.10.1/README.md"
+      },
+      "updates": {
+        "attrs": {
+          "http.checksum": "sha256:6e4b94fc270e708e1068be28bd3551dc6917a4fc5a61293d51bb36e6b75c4b53"
+        }
+      }
+    }
+  ]
+}
+```
+
+Use it in a build:
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --local dockerfile=. \
+  --local context=. \
+  --source-policy-file policy.json
+```
+
+## Source policy and reproducible builds
+
+Source policy is one layer of a broader reproducible-build strategy. Pinning sources ensures that the inputs to a build are identical across invocations. Combine it with `SOURCE_DATE_EPOCH` to also pin file timestamps in the output image.
+
+See the [build reproducibility guide](/building/build-reproducibility) for details on timestamp pinning and the `rewrite-timestamp` exporter option.

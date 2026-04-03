@@ -1,0 +1,311 @@
+---
+title: LLB
+description: LLB (Low-Level Builder) is BuildKit's binary protobuf intermediate representation — a DAG of typed operations that is concurrently executable, efficiently cacheable, and vendor-neutral.
+---
+
+LLB (Low-Level Builder) is the internal language that BuildKit uses to describe a build. Frontends like Dockerfile parsing never run build steps themselves — they translate a build definition into LLB, and BuildKit's solver executes the resulting graph.
+
+> LLB is to Dockerfile what LLVM IR is to C.
+
+## What LLB is
+
+LLB is a **binary protobuf format** that encodes a directed acyclic graph (DAG) of build operations. The graph structure is defined in `solver/pb/ops.proto`. Each vertex in the graph is an `Op` message; edges between vertices represent data dependencies.
+
+```
+Definition (serialized DAG)
+  └── repeated Op vertices
+        ├── inputs: edges to dependency vertices
+        ├── op: one of ExecOp | SourceOp | FileOp | BuildOp | MergeOp | DiffOp
+        ├── platform: target OS/arch
+        └── constraints: worker selector
+```
+
+The top-level wire message is `Definition`:
+
+```proto
+// Definition is the LLB definition structure with per-vertex metadata entries
+message Definition {
+    // def is a list of marshaled Op messages
+    repeated bytes def = 1;
+    // metadata contains metadata for each Op message.
+    // A key must be an LLB op digest string.
+    map<string, OpMetadata> metadata = 2;
+    // Source contains source mapping information for the vertexes in the definition
+    Source Source = 3;
+}
+```
+
+## Key properties
+
+<CardGroup cols={3}>
+  <Card title="Concurrently executable" icon="bolt">
+    Independent branches of the DAG have no ordering constraint, so the solver runs them in parallel automatically.
+  </Card>
+  <Card title="Efficiently cacheable" icon="database">
+    Each vertex is identified by a deterministic content digest. A cache hit skips re-execution entirely.
+  </Card>
+  <Card title="Vendor-neutral" icon="globe">
+    Any language or tool can generate LLB. There is no dependency on Dockerfile syntax or Docker tooling.
+  </Card>
+</CardGroup>
+
+## Operation types
+
+The `Op` message contains a `oneof op` field that selects one of the following operation types, all defined in `solver/pb/ops.proto`:
+
+<AccordionGroup>
+  <Accordion title="SourceOp — fetch inputs">
+    Fetches a source by URI scheme. The identifier encodes the source type: `docker-image://`, `local://`, `git://`, or an HTTP/HTTPS URL.
+
+    ```proto
+    // SourceOp specifies a source such as build contexts and images.
+    message SourceOp {
+        // identifier e.g. local://, docker-image://, git://, https://...
+        string identifier = 1;
+        // attrs are defined in attr.go
+        map<string, string> attrs = 2;
+    }
+    ```
+  </Accordion>
+  <Accordion title="ExecOp — run a command">
+    Executes a command in a container. Specifies the command arguments, environment, working directory, network mode, security mode, and a list of mounts. Each mount can be a bind, cache, secret, SSH agent socket, or tmpfs.
+
+    ```proto
+    // ExecOp executes a command in a container.
+    message ExecOp {
+        Meta meta = 1;
+        repeated Mount mounts = 2;
+        NetMode network = 3;
+        SecurityMode security = 4;
+        repeated SecretEnv secretenv = 5;
+        repeated CDIDevice cdiDevices = 6;
+    }
+    ```
+  </Accordion>
+  <Accordion title="FileOp — filesystem operations">
+    Performs one or more filesystem mutations without spawning a container: copy, mkdir, mkfile, rm, or symlink. Using `FileOp` instead of `ExecOp` for these operations avoids the overhead of container creation.
+
+    ```proto
+    message FileOp {
+        repeated FileAction actions = 2;
+    }
+
+    message FileAction {
+        int64 input = 1;
+        int64 secondaryInput = 2;
+        int64 output = 3;
+        oneof action {
+            FileActionCopy   copy    = 4;
+            FileActionMkFile mkfile  = 5;
+            FileActionMkDir  mkdir   = 6;
+            FileActionRm     rm      = 7;
+            FileActionSymlink symlink = 8;
+        }
+    }
+    ```
+  </Accordion>
+  <Accordion title="MergeOp — merge filesystems">
+    Merges multiple filesystem inputs into a single output by overlaying them in order. This is more cache-efficient than chaining copy operations.
+
+    ```proto
+    message MergeOp {
+        repeated MergeInput inputs = 1;
+    }
+    ```
+  </Accordion>
+  <Accordion title="DiffOp — compute a diff">
+    Computes the diff between two filesystem states (lower and upper), producing only the changed layer. Useful for extracting the result of a mutation without the base layer.
+
+    ```proto
+    message DiffOp {
+        LowerDiffInput lower = 1;
+        UpperDiffInput upper = 2;
+    }
+    ```
+  </Accordion>
+  <Accordion title="BuildOp — nested build invocation">
+    Invokes a nested build. Allows a build step to produce an LLB definition that is then executed as a sub-build. Used by the gateway frontend and tools like the `gobuild` example.
+
+    ```proto
+    // BuildOp is used for nested build invocation.
+    message BuildOp {
+        int64 builder = 1;
+        map<string, BuildInput> inputs = 2;
+        Definition def = 3;
+        map<string, string> attrs = 4;
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## The Go LLB client API
+
+The `github.com/moby/buildkit/client/llb` package provides a Go API for constructing LLB graphs. The central type is `State` — an immutable value that represents the output of one or more operations. Every method on `State` returns a new `State`; the graph is built lazily and serialized when `Marshal` is called.
+
+### Source constructors
+
+```go
+// Pull an image from a registry
+st := llb.Image("docker.io/library/golang:1.26-alpine")
+
+// Clone a git repository (shallow by default)
+// llb.Git("https://github.com/moby/buildkit.git", "v0.11.6")
+st := llb.Git("github.com/opencontainers/runc", "v1.1.7")
+
+// Expose a local directory from the client machine
+st := llb.Local("context")
+
+// Fetch a file over HTTP
+st := llb.HTTP("https://example.com/archive.tar.gz",
+    llb.Checksum("sha256:abc123..."))
+
+// Start from an empty filesystem
+st := llb.Scratch()
+```
+
+### Exec and file operations
+
+```go
+// Run a shell command inside the state's filesystem
+execState := st.Run(llb.Shlex("apk add --no-cache git"))
+
+// Access the root filesystem output of the exec
+root := execState.Root()
+
+// Mount another state at a path during an exec
+execState.AddMount("/src", llb.Git("github.com/moby/buildkit", "master"))
+
+// Copy a file using FileOp (no container spawned)
+st = st.File(llb.Copy(src, "/bin/myapp", "/usr/local/bin/myapp"))
+```
+
+### Marshaling and sending to buildkitd
+
+```go
+// Serialize the graph to a Definition (protobuf)
+dt, err := st.Marshal(context.TODO(), llb.LinuxAmd64)
+if err != nil {
+    panic(err)
+}
+// Write the serialized definition to stdout
+llb.WriteTo(dt, os.Stdout)
+```
+
+The definition can then be piped to `buildctl build` or sent via the gRPC API.
+
+## Real example: building BuildKit itself
+
+The following is taken directly from `examples/buildkit2/buildkit.go`. It uses `llb.Git` sources (instead of running `git clone` inside a container) for better caching.
+
+```go
+package main
+
+import (
+    "context"
+    "os"
+
+    "github.com/moby/buildkit/client/llb"
+    "github.com/moby/buildkit/util/system"
+)
+
+func goBuildBase() llb.State {
+    goAlpine := llb.Image("docker.io/library/golang:1.26-alpine")
+    return goAlpine.
+        AddEnv("PATH", "/usr/local/go/bin:"+system.DefaultPathEnvUnix).
+        AddEnv("GOPATH", "/go").
+        Run(llb.Shlex("apk add --no-cache g++ linux-headers libseccomp-dev make")).Root()
+}
+
+func goRepo(s llb.State, repo, ref string, g ...llb.GitOption) func(ro ...llb.RunOption) llb.State {
+    dir := "/go/src/" + repo
+    return func(ro ...llb.RunOption) llb.State {
+        es := s.Dir(dir).Run(ro...)
+        es.AddMount(dir, llb.Git(repo, ref, g...))
+        return es.AddMount(dir+"/bin", llb.Scratch())
+    }
+}
+
+func runc(version string) llb.State {
+    return goRepo(goBuildBase(), "github.com/opencontainers/runc", version)(
+        llb.Shlex("go build -o ./bin/runc ./"),
+    )
+}
+
+func buildkit(withContainerd bool) llb.State {
+    run := goRepo(goBuildBase(), "github.com/moby/buildkit", "master")
+
+    buildkitd := run(llb.Shlex("go build -o ./bin/buildkitd ./cmd/buildkitd"))
+    buildctl  := run(llb.Shlex("go build -o ./bin/buildctl ./cmd/buildctl"))
+
+    r := llb.Image("docker.io/library/alpine:latest").With(
+        copyAll(buildctl, "/bin"),
+        copyAll(buildkitd, "/bin"),
+        copyAll(runc("v1.1.7"), "/bin"),
+    )
+    return r
+}
+
+// copyAll copies the contents of src into destPath on s.
+func copyAll(src llb.State, destPath string) llb.StateOption {
+    return func(s llb.State) llb.State {
+        cp := llb.Image("docker.io/library/alpine:latest").
+            Run(llb.Shlexf("cp -a /src/. /dest%s", destPath))
+        cp.AddMount("/src", src)
+        return cp.AddMount("/dest", s)
+    }
+}
+
+func main() {
+    bk := buildkit(true)
+    dt, err := bk.Marshal(context.TODO(), llb.LinuxAmd64)
+    if err != nil {
+        panic(err)
+    }
+    llb.WriteTo(dt, os.Stdout)
+}
+```
+
+Run it and inspect the LLB graph:
+
+```bash
+go run examples/buildkit2/buildkit.go \
+    | buildctl debug dump-llb \
+    | jq .
+```
+
+Pass `--dot` to generate a Graphviz dot diagram of the full dependency graph.
+
+## Inspecting LLB definitions
+
+```bash
+# Dump LLB as JSON
+go run examples/buildkit0/buildkit.go | buildctl debug dump-llb | jq .
+
+# Generate a dot graph
+go run examples/buildkit0/buildkit.go | buildctl debug dump-llb --dot
+```
+
+## Languages that compile to LLB
+
+Because LLB is vendor-neutral, many tools generate it directly:
+
+| Tool | Description |
+|------|-------------|
+| Dockerfile | Built-in `dockerfile.v0` frontend |
+| [Buildpacks](https://github.com/tonistiigi/buildkit-pack) | Cloud Native Buildpacks |
+| [HLB](https://github.com/openllb/hlb) | High-Level Builder DSL |
+| [Earthfile (Earthly)](https://github.com/earthly/earthly) | Make-like build language |
+| [Mockerfile](https://matt-rickard.com/building-a-new-dockerfile-frontend/) | Alternative Dockerfile frontend |
+| [Gockerfile](https://github.com/po3rin/gockerfile) | Go-native build definitions |
+| [bldr (Pkgfile)](https://github.com/talos-systems/bldr/) | Package build system |
+| [Nix](https://github.com/reproducible-containers/buildkit-nix) | Nix expressions |
+| [mopy (Python)](https://github.com/cmdjulian/mopy) | Python build definitions |
+| [envd (starlark)](https://github.com/tensorchord/envd/) | ML environment builder |
+| [Blubber](https://gitlab.wikimedia.org/repos/releng/blubber) | Wikimedia build tool |
+| [Bass](https://github.com/vito/bass) | Functional build scripting |
+| [DALEC](https://github.com/project-dalec/dalec) | Declarative package builds |
+| [Dagger](https://dagger.io) | Programmable CI/CD |
+
+<Note>
+  Any program that writes a valid `Definition` protobuf to stdout can serve as an LLB producer. Pipe it to `buildctl build` or send it via the gRPC API.
+</Note>

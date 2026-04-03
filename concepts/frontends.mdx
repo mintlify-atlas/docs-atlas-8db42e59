@@ -1,0 +1,209 @@
+---
+title: Frontends
+description: Frontends are the components that translate build definitions — Dockerfiles, custom DSLs, or any OCI image — into LLB for BuildKit to execute.
+---
+
+Frontends are components that run inside BuildKit and convert any build definition format into LLB. A frontend receives raw inputs (local files, build options, arguments) and produces a serialized LLB definition that the solver can execute.
+
+> Frontends are components that run inside BuildKit and convert any build definition to LLB. There is a special frontend called gateway (`gateway.v0`) that allows using any image as a frontend.
+
+BuildKit ships with two built-in frontends: `dockerfile.v0` and `gateway.v0`.
+
+## Built-in frontends
+
+<CardGroup cols={2}>
+  <Card title="dockerfile.v0" icon="file-code">
+    Parses a Dockerfile and converts it to LLB. Bundled directly in the `buildkitd` binary. Supports all standard Dockerfile instructions plus BuildKit-specific extensions such as `RUN --mount`.
+  </Card>
+  <Card title="gateway.v0" icon="plug">
+    A meta-frontend that pulls any OCI image and runs it as a frontend process. Used to load external frontend implementations, including versioned Dockerfile frontends and entirely custom build languages.
+  </Card>
+</CardGroup>
+
+## How `dockerfile.v0` works
+
+When you specify `--frontend=dockerfile.v0`, `buildkitd` invokes the Dockerfile frontend that is compiled into the daemon itself. The frontend:
+
+1. Reads the `Dockerfile` from the local source provided via `--local dockerfile=.`.
+2. Parses each instruction (`FROM`, `RUN`, `COPY`, etc.) and translates it to the corresponding LLB operations.
+3. Returns the completed LLB `Definition` to the solver.
+
+The solver then executes the graph, caching results at the instruction level.
+
+### Building with `dockerfile.v0`
+
+```bash
+buildctl build \
+    --frontend=dockerfile.v0 \
+    --local context=. \
+    --local dockerfile=.
+```
+
+Pass build arguments and a target stage:
+
+```bash
+buildctl build \
+    --frontend=dockerfile.v0 \
+    --local context=. \
+    --local dockerfile=. \
+    --opt target=foo \
+    --opt build-arg:foo=bar
+```
+
+Use a non-default filename:
+
+```bash
+buildctl build \
+    --frontend=dockerfile.v0 \
+    --local context=. \
+    --local dockerfile=. \
+    --opt filename=./Dockerfile.production
+```
+
+<Note>
+  `--local` exposes local source files from the client to the builder. `context` and `dockerfile` are the names the Dockerfile frontend looks for to locate the build context and the Dockerfile respectively.
+</Note>
+
+## How `gateway.v0` works
+
+`gateway.v0` is a meta-frontend. When invoked, it:
+
+1. Pulls the OCI image identified by `--opt source=<image>`.
+2. Starts a container from that image with access to the BuildKit gateway gRPC API.
+3. The container process runs arbitrary code to produce an LLB definition and returns it via the gateway API.
+4. `buildkitd` executes the returned LLB definition normally.
+
+This allows any OCI image to act as a BuildKit frontend, as long as it implements the gateway client protocol.
+
+### Building with an external Dockerfile frontend image
+
+External Dockerfile frontend versions are published to `docker/dockerfile` and `docker/dockerfile-upstream`:
+
+```bash
+# Use the stable Dockerfile frontend from Docker Hub
+buildctl build \
+    --frontend gateway.v0 \
+    --opt source=docker/dockerfile \
+    --local context=. \
+    --local dockerfile=.
+```
+
+```bash
+# Build from a remote Git context with the external frontend
+buildctl build \
+    --frontend gateway.v0 \
+    --opt source=docker/dockerfile \
+    --opt context=https://github.com/moby/moby.git \
+    --opt build-arg:APT_MIRROR=cdn-fastly.deb.debian.org
+```
+
+```bash
+# Use master branch of the upstream Dockerfile frontend
+buildctl build \
+    --frontend gateway.v0 \
+    --opt source=docker/dockerfile-upstream:master \
+    --local context=. \
+    --local dockerfile=.
+```
+
+<Tip>
+  Use `docker/dockerfile-upstream:master-labs` to test experimental Dockerfile syntax before it is promoted to a stable release.
+</Tip>
+
+## The frontend API
+
+The `Frontend` interface is defined in `frontend/frontend.go`:
+
+```go
+// Frontend is the interface that a frontend must implement.
+type Frontend interface {
+    Solve(
+        ctx     context.Context,
+        llb     FrontendLLBBridge,
+        exec    executor.Executor,
+        opt     map[string]string,
+        inputs  map[string]*pb.Definition,
+        sid     string,
+        sm      *session.Manager,
+    ) (*Result, error)
+}
+
+// FrontendLLBBridge is the interface the frontend uses to communicate
+// back to the solver: resolve image metadata and submit LLB sub-graphs.
+type FrontendLLBBridge interface {
+    sourceresolver.MetaResolver
+    Solve(ctx context.Context, req SolveRequest, sid string) (*Result, error)
+    Warn(ctx context.Context, dgst digest.Digest, msg string, opts WarnOpts) error
+}
+```
+
+The `Solve` method on `Frontend` receives:
+
+| Parameter | Description |
+|-----------|-------------|
+| `llb` | Bridge to the solver: resolve image metadata, submit sub-graphs |
+| `exec` | Executor for running containers (used by gateway-style frontends) |
+| `opt` | Key-value options passed via `--opt` on the CLI |
+| `inputs` | Named LLB definitions passed as named inputs |
+| `sid` | Session ID for the build |
+| `sm` | Session manager for accessing client-side resources |
+
+The `KeySource` constant (`"source"`) is the option key that `gateway.v0` reads to determine which OCI image to run as the frontend:
+
+```go
+const (
+    // KeySource is the option key used by the gateway frontend to represent
+    // the source for the external frontend
+    KeySource = "source"
+)
+```
+
+## Implementing a custom frontend
+
+A custom frontend is any program that:
+
+1. Implements the gateway client protocol (available in `frontend/gateway/client`).
+2. Is packaged as an OCI image.
+3. When run by `gateway.v0`, calls `client.Build(ctx, opts, ...)` to submit an LLB definition.
+
+<Steps>
+  <Step title="Write a Go program using the gateway client">
+    Import `github.com/moby/buildkit/frontend/gateway/client` and call `grpcclient.RunFromEnvironment` to connect to the gateway API automatically.
+  </Step>
+  <Step title="Produce an LLB definition">
+    Use the `github.com/moby/buildkit/client/llb` package to construct a `State` graph, marshal it to a `Definition`, and pass it to `client.Build`.
+  </Step>
+  <Step title="Package as an OCI image">
+    Build and push your frontend binary in an OCI image to any registry.
+  </Step>
+  <Step title="Invoke via gateway.v0">
+    Reference your image with `--frontend gateway.v0 --opt source=<your-image>`.
+
+    ```bash
+    buildctl build \
+        --frontend gateway.v0 \
+        --opt source=myregistry.example.com/my-frontend:latest \
+        --local context=.
+    ```
+  </Step>
+</Steps>
+
+## Frontend configuration in buildkitd.toml
+
+Both built-in frontends can be enabled or disabled and configured in `/etc/buildkit/buildkitd.toml`:
+
+```toml
+[frontend."dockerfile.v0"]
+  enabled = true
+
+[frontend."gateway.v0"]
+  enabled = true
+  # If allowedRepositories is empty, all gateway sources are allowed.
+  # Otherwise, only the listed repositories are allowed as a gateway source.
+  # NOTE: Only the repository name (without tag) is compared.
+  allowedRepositories = []
+```
+
+<Warning>
+  Setting `allowedRepositories` for `gateway.v0` is important in shared environments. Without it, any OCI image can be used as a frontend, which may run arbitrary code inside `buildkitd`.
+</Warning>

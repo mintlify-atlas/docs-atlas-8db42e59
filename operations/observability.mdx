@@ -1,0 +1,172 @@
+---
+title: "Observability"
+description: "Monitor BuildKit with OpenTelemetry tracing, build history, disk usage, Go profiling, structured logs, and build metadata output."
+---
+
+## OpenTelemetry tracing
+
+BuildKit supports [OpenTelemetry](https://opentelemetry.io/) for distributed tracing across the `buildkitd` gRPC API and `buildctl` commands.
+
+### Sending traces to Jaeger
+
+Set the `JAEGER_TRACE` environment variable to the Jaeger UDP collection address before starting `buildkitd` and running `buildctl`:
+
+```bash
+export JAEGER_TRACE=0.0.0.0:6831
+```
+
+Any subsequent `buildctl` command emits trace spans that appear in the Jaeger UI.
+
+### Starting Jaeger locally with Docker
+
+```bash
+docker run -d \
+  -p 6831:6831/udp \
+  -p 16686:16686 \
+  jaegertracing/all-in-one:latest
+```
+
+After restarting `buildkitd` and running a build, open `http://127.0.0.1:16686/` to view traces.
+
+<Note>
+  On Windows, if you run Jaeger outside of a container using
+  `jaeger-all-in-one.exe`, set the environment variable with
+  `setx -m JAEGER_TRACE "0.0.0.0:6831"` and restart `buildkitd` in a new
+  terminal.
+</Note>
+
+### OTEL socket path
+
+For environments where you want to route traces to a local OpenTelemetry collector via a Unix socket, configure the socket path in `buildkitd.toml`:
+
+```toml
+[otel]
+  socketPath = "/run/buildkit/otel-grpc.sock"
+```
+
+## Build history
+
+BuildKit records metadata about completed builds in a history API. You can control how long entries are retained and the maximum number of entries in `buildkitd.toml`:
+
+```toml
+[history]
+  # Maximum age of history entries in seconds (172800 = 48 hours)
+  maxAge = 172800
+  # Maximum number of history entries to keep
+  maxEntries = 50
+```
+
+## Disk usage
+
+Inspect local build cache usage with `buildctl du`:
+
+```bash
+buildctl du -v
+```
+
+The `-v` flag shows verbose output, breaking down usage by individual cache entries. The default cache root is `/var/lib/buildkit`.
+
+To prune the cache:
+
+```bash
+buildctl prune
+```
+
+## Go profiling (debug address)
+
+`buildkitd` can expose Go pprof endpoints for profiling and debugging. Configure the address in `buildkitd.toml`:
+
+```toml
+[grpc]
+  debugAddress = "0.0.0.0:6060"
+```
+
+Once running, standard Go profiling tools can connect:
+
+```bash
+go tool pprof http://0.0.0.0:6060/debug/pprof/profile
+```
+
+<Warning>
+  Do not expose the debug address on a public interface in production. It
+  provides unrestricted access to heap dumps, goroutine stacks, and CPU
+  profiles.
+</Warning>
+
+## Log formats
+
+`buildkitd` supports two log output formats. Set the format in `buildkitd.toml`:
+
+```toml
+[log]
+  format = "json"   # or "text"
+```
+
+<Tabs>
+  <Tab title="text">
+    Human-readable log lines. The default format. Useful for local development
+    and direct terminal inspection.
+  </Tab>
+
+  <Tab title="json">
+    Structured JSON log lines. Recommended for production environments where
+    logs are ingested by a log aggregation system (e.g., Elasticsearch,
+    Loki, Splunk).
+  </Tab>
+</Tabs>
+
+## Build metadata output
+
+To capture build result metadata (such as the image digest) after a build, pass the `--metadata-file` flag to `buildctl build`:
+
+```bash
+buildctl build ... --metadata-file metadata.json
+```
+
+The file is written as a JSON object. Example output:
+
+```json
+{
+  "containerimage.config.digest": "sha256:2937f66a9722f7f4a2df583de2f8cb97fc9196059a410e7f00072fc918930e66",
+  "containerimage.descriptor": {
+    "annotations": {
+      "config.digest": "sha256:2937f66a9722f7f4a2df583de2f8cb97fc9196059a410e7f00072fc918930e66",
+      "org.opencontainers.image.created": "2022-02-08T21:28:03Z"
+    },
+    "digest": "sha256:19ffeab6f8bc9293ac2c3fdf94ebe28396254c993aea0b5a542cfb02e0883fa3",
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "size": 506
+  },
+  "containerimage.digest": "sha256:19ffeab6f8bc9293ac2c3fdf94ebe28396254c993aea0b5a542cfb02e0883fa3"
+}
+```
+
+The directory containing the target file must exist and be writable before the build runs.
+
+## Color output controls
+
+`buildctl` colorizes terminal output by default. You can customize or disable this behavior with environment variables.
+
+### BUILDKIT_COLORS
+
+Set `BUILDKIT_COLORS` to customize the color palette:
+
+```bash
+export BUILDKIT_COLORS="run=green:warning=yellow:error=red:cancel=255,165,0"
+```
+
+The value is a colon-separated list of `key=color` pairs. Colors can be named colors or RGB triples. Parsing errors are silently ignored and the default colors are used for the affected keys.
+
+To disable all color output (as recommended by [no-color.org](https://no-color.org/)):
+
+```bash
+export NO_COLOR=1
+```
+
+### BUILDKIT_TTY_LOG_LINES
+
+In TTY mode, `buildctl` shows the most recent log lines for each active build step. The default is 6 lines. Adjust it with:
+
+```bash
+export BUILDKIT_TTY_LOG_LINES=20
+```

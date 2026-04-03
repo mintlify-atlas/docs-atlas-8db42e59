@@ -1,0 +1,247 @@
+---
+title: Build output formats
+description: BuildKit supports multiple output formats for build results, from pushing to a registry to exporting local files or tarballs.
+---
+
+By default, build results and intermediate cache remain internal to BuildKit. You must specify an `--output` flag to retrieve the result.
+
+## Image / Registry
+
+Push a built image directly to a container registry.
+
+```bash
+buildctl build ... --output type=image,name=docker.io/username/image,push=true
+```
+
+To push to multiple registries at once, separate names with a comma (quote the value):
+
+```bash
+buildctl build ... --output type=image,\"name=docker.io/username/image,docker.io/username2/image2\",push=true
+```
+
+If registry credentials are required, `buildctl` reads `$DOCKER_CONFIG/config.json` (defaults to `~/.docker/config.json`).
+
+### Push by digest
+
+Push an image without a tag, identified only by its content digest:
+
+```bash
+buildctl build ... --output type=image,push-by-digest=true,push=true
+```
+
+### All image/registry options
+
+<AccordionGroup>
+  <Accordion title="Naming and push options">
+    | Key | Description |
+    |-----|-------------|
+    | `name=<value>` | Image name(s), comma-separated for multiple registries |
+    | `push=true` | Push after creating the image |
+    | `push-by-digest=true` | Push unnamed image (identified by digest only) |
+    | `registry.insecure=true` | Push to an insecure HTTP registry |
+    | `dangling-name-prefix=<value>` | Name image with `prefix@<digest>` for anonymous images |
+    | `name-canonical=true` | Add an additional canonical name `name@<digest>` |
+  </Accordion>
+
+  <Accordion title="Compression options">
+    | Key | Description |
+    |-----|-------------|
+    | `compression=<uncompressed\|gzip\|estargz\|zstd>` | Compression type for new and cached layers. Default: `gzip`. Use `estargz` with `oci-mediatypes=true` |
+    | `compression-level=<value>` | Compression level: `0`–`9` for gzip/estargz, `0`–`22` for zstd |
+    | `force-compression=true` | Forcefully recompress all layers, including already-existing ones |
+  </Accordion>
+
+  <Accordion title="OCI and format options">
+    | Key | Description |
+    |-----|-------------|
+    | `oci-mediatypes=true` | Use OCI media types in the configuration JSON instead of Docker's |
+    | `oci-artifact=false` | Use OCI artifact format for attestations |
+    | `unpack=true` | Unpack the image after creation (for use with containerd) |
+    | `store=true` | Store result images in the worker's image store and ensure all blobs are in the content store. Default: `true`. Ignored for OCI workers |
+  </Accordion>
+
+  <Accordion title="Reproducibility options">
+    | Key | Description |
+    |-----|-------------|
+    | `rewrite-timestamp=true` | Rewrite file timestamps to the `SOURCE_DATE_EPOCH` value. See [Build reproducibility](/building/build-reproducibility) |
+  </Accordion>
+
+  <Accordion title="Annotation options">
+    | Key | Description |
+    |-----|-------------|
+    | `annotation.<key>=<value>` | Attach an annotation to the built image manifests |
+    | `annotation-<type>.<key>=<value>` | Attach to a specific object type: `manifest`, `manifest-descriptor`, `index`, or `index-descriptor` |
+    | `annotation[<platform>].<key>=<value>` | Attach to a specific platform manifest |
+    | `annotation-<type>[<platform>].<key>=<value>` | Combined type and platform targeting |
+  </Accordion>
+</AccordionGroup>
+
+### Inline cache with image push
+
+To embed cache metadata into the pushed image, combine the image output with an inline cache export:
+
+```bash
+buildctl build ... \
+  --output type=image,name=docker.io/username/image,push=true \
+  --export-cache type=inline \
+  --import-cache type=registry,ref=docker.io/username/image
+```
+
+## Local directory
+
+Copy build output files directly to the client machine. Useful when BuildKit is used to build artifacts other than container images.
+
+```bash
+buildctl build ... --output type=local,dest=path/to/output-dir
+```
+
+To export only specific files, use a multi-stage Dockerfile with a `scratch` final stage:
+
+```dockerfile
+FROM builder AS build
+# ... build steps
+
+FROM scratch AS testresult
+COPY --from=build /usr/src/app/testresult.xml .
+```
+
+```bash
+buildctl build ... --opt target=testresult --output type=local,dest=path/to/output-dir
+```
+
+### Multi-platform local output
+
+For multi-platform builds, a subfolder matching each target platform is created automatically:
+
+```dockerfile
+FROM busybox AS build
+ARG TARGETOS
+ARG TARGETARCH
+RUN mkdir /out && echo foo > /out/hello-$TARGETOS-$TARGETARCH
+
+FROM scratch
+COPY --from=build /out /
+```
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --opt platform=linux/amd64,linux/arm64 \
+  --output type=local,dest=./bin/release
+```
+
+This produces:
+
+```
+./bin/
+└── release
+    ├── linux_amd64
+    │   └── hello-linux-amd64
+    └── linux_arm64
+        └── hello-linux-arm64
+```
+
+### Merge platforms into one directory
+
+Set `platform-split=false` to merge files from all platforms into the same destination directory instead of creating per-platform subfolders:
+
+```bash
+buildctl build \
+  --frontend dockerfile.v0 \
+  --opt platform=linux/amd64,linux/arm64 \
+  --output type=local,dest=./bin/release,platform-split=false
+```
+
+Output:
+
+```
+./bin/
+└── release
+    ├── hello-linux-amd64
+    └── hello-linux-arm64
+```
+
+## Tar
+
+Export build output as a tarball. Functionally identical to the local exporter but transfers files through a tar archive.
+
+<Tabs>
+  <Tab title="To file">
+    ```bash
+    buildctl build ... --output type=tar,dest=out.tar
+    ```
+  </Tab>
+  <Tab title="To stdout">
+    ```bash
+    buildctl build ... --output type=tar > out.tar
+    ```
+  </Tab>
+</Tabs>
+
+## Docker tarball
+
+Export an image in Docker's tarball format, compatible with `docker load`.
+
+```bash
+buildctl build ... --output type=docker,name=myimage | docker load
+```
+
+<Note>
+  The exported Docker tarball is also compatible with the OCI image specification.
+</Note>
+
+## OCI tarball
+
+Export an image as an OCI-spec compliant tarball.
+
+<Tabs>
+  <Tab title="To file">
+    ```bash
+    buildctl build ... --output type=oci,dest=path/to/output.tar
+    ```
+  </Tab>
+  <Tab title="To stdout">
+    ```bash
+    buildctl build ... --output type=oci > output.tar
+    ```
+  </Tab>
+</Tabs>
+
+## containerd image store
+
+Store the built image directly in the containerd image store. The containerd worker must be enabled (`--oci-worker=false --containerd-worker=true`).
+
+```bash
+buildctl build ... --output type=image,name=docker.io/username/image
+ctr --namespace=buildkit images ls
+```
+
+<Note>
+  To change the containerd namespace, set `worker.containerd.namespace` in `/etc/buildkit/buildkitd.toml`.
+</Note>
+
+## Metadata file
+
+Pass `--metadata-file` to write build metadata (image digest, descriptor, config digest) as JSON to a file. The directory of the specified file must already exist.
+
+```bash
+buildctl build ... --metadata-file metadata.json
+```
+
+Example output:
+
+```json
+{
+  "containerimage.config.digest": "sha256:2937f66a9722f7f4a2df583de2f8cb97fc9196059a410e7f00072fc918930e66",
+  "containerimage.descriptor": {
+    "annotations": {
+      "config.digest": "sha256:2937f66a9722f7f4a2df583de2f8cb97fc9196059a410e7f00072fc918930e66",
+      "org.opencontainers.image.created": "2022-02-08T21:28:03Z"
+    },
+    "digest": "sha256:19ffeab6f8bc9293ac2c3fdf94ebe28396254c993aea0b5a542cfb02e0883fa3",
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "size": 506
+  },
+  "containerimage.digest": "sha256:19ffeab6f8bc9293ac2c3fdf94ebe28396254c993aea0b5a542cfb02e0883fa3"
+}
+```

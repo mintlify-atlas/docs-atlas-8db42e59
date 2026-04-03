@@ -1,0 +1,139 @@
+---
+title: Architecture
+description: How BuildKit is structured — the daemon, client, LLB intermediate representation, solver, and pluggable worker backends.
+---
+
+BuildKit is a toolkit for converting source code to build artifacts in an efficient, expressive, and repeatable manner. It is composed of two primary components that communicate over a gRPC API.
+
+## The two-component model
+
+<CardGroup cols={2}>
+  <Card title="buildkitd" icon="server">
+    The long-running daemon process. It exposes a gRPC API, manages the solver, and dispatches work to a worker backend. Runs as root (or rootless) on Linux.
+  </Card>
+  <Card title="buildctl" icon="terminal">
+    The command-line client. It connects to `buildkitd` over a Unix socket or TCP, submits build requests, and streams build progress back to the terminal.
+  </Card>
+</CardGroup>
+
+The daemon listens on `/run/buildkit/buildkitd.sock` by default. Both Unix sockets and TCP are supported:
+
+```bash
+# Start the daemon (Unix socket, default)
+sudo buildkitd
+
+# Start the daemon on a TCP address with mTLS
+buildkitd \
+  --addr tcp://0.0.0.0:1234 \
+  --tlscacert /path/to/ca.pem \
+  --tlscert /path/to/cert.pem \
+  --tlskey /path/to/key.pem
+```
+
+```bash
+# Connect the client to a TCP daemon
+buildctl \
+  --addr tcp://example.com:1234 \
+  --tlscacert /path/to/ca.pem \
+  --tlscert /path/to/clientcert.pem \
+  --tlskey /path/to/clientkey.pem \
+  build ...
+```
+
+<Warning>
+  Enabling TCP without mTLS is dangerous because executor containers (Dockerfile `RUN` containers) can call the BuildKit API directly.
+</Warning>
+
+## gRPC API
+
+`buildkitd` exposes its full functionality over a gRPC API. The `buildctl` client and higher-level tools like Docker Buildx communicate with the daemon exclusively through this API. This means the daemon and client can run on different machines — for example, the daemon inside a Docker container or a Kubernetes pod, with the client on a developer laptop.
+
+```bash
+# Run the daemon in a container and connect to it remotely
+docker run -d --name buildkitd --privileged moby/buildkit:latest
+export BUILDKIT_HOST=docker-container://buildkitd
+buildctl build --help
+```
+
+## LLB: the intermediate representation
+
+LLB (Low-Level Builder) is the binary protobuf format that BuildKit uses internally to represent a build. Frontends (such as Dockerfile parsing) never execute build steps directly — they produce an LLB definition, which is then handed to the solver.
+
+LLB is a directed acyclic graph (DAG) of operations. Each node in the graph is an `Op` message (defined in `solver/pb/ops.proto`). Key properties:
+
+- **Concurrently executable** — independent branches of the graph run in parallel automatically.
+- **Efficiently cacheable** — each vertex is identified by a deterministic digest; a cache hit skips re-execution.
+- **Vendor-neutral** — any language or tool can generate LLB, not just Dockerfile.
+
+See the [LLB concept page](/concepts/llb) for a full description.
+
+## Build request flow
+
+<Steps>
+  <Step title="Frontend parses the build definition">
+    The client calls `buildctl build --frontend=<name>`. The named frontend (for example `dockerfile.v0`) receives the raw build inputs — local files, options, and arguments — and converts them into an LLB definition.
+  </Step>
+  <Step title="LLB definition is sent to the solver">
+    The serialized LLB protobuf is transmitted to `buildkitd` over gRPC. The solver reads the DAG structure of the definition.
+  </Step>
+  <Step title="Solver resolves the graph">
+    The solver walks the DAG, checks the build cache for each vertex digest, and determines which operations must run. Independent vertices are scheduled concurrently.
+  </Step>
+  <Step title="Workers execute each operation">
+    The solver dispatches runnable operations to the active worker backend (OCI/runc or containerd). The worker creates containers, mounts filesystems, and runs processes.
+  </Step>
+  <Step title="Results are returned and optionally exported">
+    Completed filesystem snapshots are assembled into the requested output format — registry image, local directory, OCI tarball, etc. — and transferred back to the client.
+  </Step>
+</Steps>
+
+## Build result caching
+
+Caching operates at the individual instruction level. Every `Op` vertex in the LLB graph is identified by a deterministic content digest. Before executing a vertex, the solver checks whether a cached result already exists for that digest. If it does, the cached snapshot is reused and the operation is skipped entirely.
+
+Cache records can be exported and imported across machines:
+
+```bash
+# Export cache to a registry
+buildctl build ... \
+  --output type=image,name=docker.io/username/image,push=true \
+  --export-cache type=registry,ref=docker.io/username/cache
+
+# Import cache from a registry
+buildctl build ... \
+  --import-cache type=registry,ref=docker.io/username/cache
+```
+
+<Tip>
+  Use `mode=max` on `--export-cache` to export cache for all intermediate steps, not just the final image layers.
+</Tip>
+
+## Pluggable worker backends
+
+BuildKit separates the _scheduling_ of build operations (the solver) from the _execution_ of those operations (the worker). This lets the same build definition run on different container runtimes.
+
+Two worker backends ship with BuildKit:
+
+| Worker | Runtime | Enabled by default |
+|--------|---------|-------------------|
+| `oci` | runc or crun | Yes |
+| `containerd` | containerd | No |
+
+Workers are selected with daemon startup flags:
+
+```bash
+# Use the containerd worker instead of the OCI worker
+buildkitd --oci-worker=false --containerd-worker=true
+```
+
+Both workers can be active at the same time. See the [workers concept page](/concepts/workers) for configuration details.
+
+## Distributable workers
+
+Multiple `buildkitd` instances can form a build cluster. `buildctl build` can be called against a load-balanced pool of daemons. For cache coherence across instances, BuildKit supports client-side consistent hashing so that identical build inputs are routed to the same daemon.
+
+```bash
+# Example: consistent-hash load balancing across two daemons
+buildctl --addr=tcp://buildkitd-0:1234 build ...
+buildctl --addr=tcp://buildkitd-1:1234 build ...
+```

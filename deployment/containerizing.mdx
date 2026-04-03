@@ -1,0 +1,190 @@
+---
+title: Running BuildKit in Containers
+description: Run the buildkitd daemon inside a Docker, Podman, or Nerdctl container, including rootless and daemonless modes.
+---
+
+BuildKit can be run by launching the `buildkitd` daemon inside a container and accessing it remotely via the `BUILDKIT_HOST` environment variable or the `--addr` flag on `buildctl`.
+
+## Available images
+
+Container images are published as [`moby/buildkit`](https://hub.docker.com/r/moby/buildkit/tags/) on Docker Hub:
+
+<CardGroup cols={2}>
+  <Card title="moby/buildkit:latest" icon="tag">
+    Built from the latest regular release. Runs as root (privileged mode required).
+  </Card>
+  <Card title="moby/buildkit:rootless" icon="user">
+    Same as `latest` but runs as an unprivileged user (UID 1000). No `--privileged` flag needed.
+  </Card>
+  <Card title="moby/buildkit:master" icon="code-branch">
+    Built from the master branch. Useful for testing unreleased features.
+  </Card>
+  <Card title="moby/buildkit:master-rootless" icon="user-shield">
+    Same as `master` but runs as an unprivileged user.
+  </Card>
+</CardGroup>
+
+## Running with Docker
+
+<Steps>
+  <Step title="Start the buildkitd container">
+    Run the daemon container in privileged mode:
+
+    ```bash
+    docker run -d --name buildkitd --privileged moby/buildkit:latest
+    ```
+  </Step>
+  <Step title="Set BUILDKIT_HOST">
+    Point `buildctl` at the running container using the `docker-container://` scheme:
+
+    ```bash
+    export BUILDKIT_HOST=docker-container://buildkitd
+    ```
+  </Step>
+  <Step title="Run builds">
+    Use `buildctl` as normal:
+
+    ```bash
+    buildctl build --help
+    ```
+  </Step>
+</Steps>
+
+### Rootless Docker container
+
+To run without `--privileged`, use the rootless image with specific security options:
+
+```bash
+docker run \
+  --name buildkitd \
+  -d \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  moby/buildkit:rootless
+
+buildctl --addr docker-container://buildkitd build ...
+```
+
+<Tip>
+  If you don't mind using `--privileged` (almost safe for rootless), the `docker run` flags can be shortened:
+
+  ```bash
+  docker run --name buildkitd -d --privileged moby/buildkit:rootless
+  ```
+</Tip>
+
+**Why each security option is needed:**
+
+- `seccomp=unconfined`: Allows syscalls such as `unshare` (used by runc) and `mount` (used by snapshotters).
+- `apparmor=unconfined`: Allows mounting filesystems. Not needed if the host OS does not use AppArmor.
+- `systempaths=unconfined`: Disables the masks for the `/proc` mount so each `RUN` instruction can have a dedicated `/proc` filesystem. Safe when running `buildkitd` as non-root.
+
+## Running with Podman
+
+To connect to a BuildKit daemon running in a Podman container, use the `podman-container://` scheme instead of `docker-container://`.
+
+```bash
+podman run -d --name buildkitd --privileged moby/buildkit:latest
+
+buildctl \
+  --addr=podman-container://buildkitd \
+  build \
+  --frontend dockerfile.v0 \
+  --local context=. \
+  --local dockerfile=. \
+  --output type=oci | podman load foo
+```
+
+<Note>
+  `sudo` is not required when using Podman.
+</Note>
+
+## Running with Nerdctl
+
+To connect to a BuildKit daemon running in a Nerdctl container, use the `nerdctl-container://` scheme.
+
+```bash
+nerdctl run -d --name buildkitd --privileged moby/buildkit:latest
+
+buildctl \
+  --addr=nerdctl-container://buildkitd \
+  build \
+  --frontend dockerfile.v0 \
+  --local context=. \
+  --local dockerfile=. \
+  --output type=oci | nerdctl load
+```
+
+<Note>
+  `sudo` is not required when using Nerdctl.
+</Note>
+
+## BUILDKIT_HOST environment variable
+
+All three container runtimes support the `BUILDKIT_HOST` environment variable to avoid passing `--addr` on every `buildctl` invocation:
+
+<Tabs>
+  <Tab title="Docker">
+    ```bash
+    export BUILDKIT_HOST=docker-container://buildkitd
+    ```
+  </Tab>
+  <Tab title="Podman">
+    ```bash
+    export BUILDKIT_HOST=podman-container://buildkitd
+    ```
+  </Tab>
+  <Tab title="Nerdctl">
+    ```bash
+    export BUILDKIT_HOST=nerdctl-container://buildkitd
+    ```
+  </Tab>
+  <Tab title="TCP">
+    ```bash
+    export BUILDKIT_HOST=tcp://example.com:1234
+    ```
+  </Tab>
+</Tabs>
+
+## Daemonless mode
+
+In daemonless mode, the client and an ephemeral daemon run together in a single container using the `buildctl-daemonless.sh` entrypoint. The daemon is started, the build runs, and the daemon exits — no persistent daemon process.
+
+<Tabs>
+  <Tab title="Privileged (rootful)">
+    ```bash
+    docker run \
+        -it \
+        --rm \
+        --privileged \
+        -v /path/to/dir:/tmp/work \
+        --entrypoint buildctl-daemonless.sh \
+        moby/buildkit:master \
+            build \
+            --frontend dockerfile.v0 \
+            --local context=/tmp/work \
+            --local dockerfile=/tmp/work
+    ```
+  </Tab>
+  <Tab title="Rootless">
+    ```bash
+    docker run \
+        -it \
+        --rm \
+        --security-opt seccomp=unconfined \
+        --security-opt apparmor=unconfined \
+        --security-opt systempaths=unconfined \
+        -v /path/to/dir:/tmp/work \
+        --entrypoint buildctl-daemonless.sh \
+        moby/buildkit:master-rootless \
+            build \
+            --frontend \
+            dockerfile.v0 \
+            --local context=/tmp/work \
+            --local dockerfile=/tmp/work
+    ```
+  </Tab>
+</Tabs>
+
+Daemonless mode is also available as a Kubernetes Job. See the [Kubernetes deployment guide](/deployment/kubernetes) for an example manifest.

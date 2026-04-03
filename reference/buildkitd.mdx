@@ -1,0 +1,308 @@
+---
+title: buildkitd
+description: Command-line reference for buildkitd, the BuildKit build daemon.
+---
+
+`buildkitd` is the BuildKit daemon that executes builds. Clients such as `buildctl` connect to it over a Unix socket or TCP.
+
+## Synopsis
+
+```bash
+buildkitd [options]
+```
+
+## Flags
+
+### General
+
+<ParamField path="--config" type="string" default="/etc/buildkit/buildkitd.toml">
+  Path to the TOML configuration file. In rootless mode the default is `~/.config/buildkit/buildkitd.toml`.
+</ParamField>
+
+<ParamField path="--debug" type="bool" default="false">
+  Enable debug output in logs.
+</ParamField>
+
+<ParamField path="--trace" type="bool" default="false">
+  Enable trace output in logs. This is highly verbose and may affect performance.
+</ParamField>
+
+<ParamField path="--root" type="string" default="/var/lib/buildkit">
+  Path to the directory used to store all BuildKit state. In rootless mode the default is `~/.local/share/buildkit`.
+</ParamField>
+
+<ParamField path="--log-format" type="string" default="text">
+  Log formatter. Accepted values: `json`, `text`.
+</ParamField>
+
+<ParamField path="--rootless" type="bool" default="false">
+  Set all default options to be compatible with rootless containers. Automatically `true` when buildkitd is launched inside a user namespace as the mapped root.
+</ParamField>
+
+### Address and socket
+
+<ParamField path="--addr" type="string[]" default="unix:///run/buildkit/buildkitd.sock">
+  Listening address. May be specified multiple times to listen on multiple sockets simultaneously. Supported schemes:
+
+  - `unix:///path/to/socket` — Unix-domain socket
+  - `tcp://<host>:<port>` — TCP socket (TLS strongly recommended)
+  - `fd://<n>` — systemd socket activation file descriptor
+</ParamField>
+
+<ParamField path="--group" type="string">
+  Group name or GID that will own all Unix socket listening addresses. On Windows, a comma-separated list of group names that will have read/write access to the named pipe.
+</ParamField>
+
+<ParamField path="--debugaddr" type="string">
+  Address for attaching Go pprof profiles and debuggers, e.g. `0.0.0.0:6060`. Also configurable with the `BUILDKITD_DEBUGADDR` environment variable.
+</ParamField>
+
+### TLS
+
+<Warning>
+When buildkitd listens on TCP, enabling mutual TLS is strongly recommended. buildkitd will warn at startup if TLS is not configured for a TCP address.
+</Warning>
+
+<ParamField path="--tlscert" type="string">
+  Path to the server TLS certificate file.
+</ParamField>
+
+<ParamField path="--tlskey" type="string">
+  Path to the server TLS private key file.
+</ParamField>
+
+<ParamField path="--tlscacert" type="string">
+  Path to the CA certificate used to verify client certificates (enables mutual TLS).
+</ParamField>
+
+### Entitlements
+
+<ParamField path="--allow-insecure-entitlement" type="string[]">
+  Allow insecure entitlements for builds. Accepted values: `network.host`, `security.insecure`, `device`. May be specified multiple times.
+
+  ```bash
+  buildkitd --allow-insecure-entitlement network.host \
+             --allow-insecure-entitlement security.insecure
+  ```
+</ParamField>
+
+### OCI worker
+
+The OCI worker runs containers using `runc` (or an alternative binary) directly without a container runtime daemon.
+
+<ParamField path="--oci-worker" type="string" default="auto">
+  Enable the OCI worker. Accepted values: `true`, `false`, `auto`. When `auto`, the worker is enabled only if `runc` or `buildkit-runc` is found in `PATH`.
+</ParamField>
+
+<ParamField path="--oci-worker-labels" type="string[]">
+  User-specific annotation labels for the OCI worker. Format: `com.example.key=value`.
+</ParamField>
+
+<ParamField path="--oci-worker-snapshotter" type="string" default="auto">
+  Snapshotter name. Accepted values: `overlayfs`, `native`, `fuse-overlayfs`, `stargz`. When `auto`, the best available option is selected.
+</ParamField>
+
+<ParamField path="--oci-worker-proxy-snapshotter-path" type="string">
+  Unix socket path of a proxy snapshotter (do not include the `unix://` prefix).
+</ParamField>
+
+<ParamField path="--oci-worker-platform" type="string[]">
+  Override the supported platforms for the OCI worker. Detected automatically when not set.
+</ParamField>
+
+<ParamField path="--oci-worker-net" type="string" default="auto">
+  Network mode for build containers. Accepted values: `auto`, `bridge`, `cni`, `host`.
+</ParamField>
+
+<ParamField path="--oci-cni-config-path" type="string">
+  Path to the CNI configuration file.
+</ParamField>
+
+<ParamField path="--oci-cni-binary-dir" type="string">
+  Directory containing CNI plugin binaries.
+</ParamField>
+
+<ParamField path="--oci-cni-pool-size" type="int">
+  Size of the CNI network namespace pool used to amortize namespace allocation overhead.
+</ParamField>
+
+<ParamField path="--oci-worker-binary" type="string">
+  Name or path of the OCI runtime binary. Defaults to `buildkit-runc` or `runc`.
+</ParamField>
+
+<ParamField path="--oci-worker-apparmor-profile" type="string">
+  Name of the AppArmor profile to apply to build containers. The profile must already be loaded.
+</ParamField>
+
+<ParamField path="--oci-worker-selinux" type="bool" default="false">
+  Apply SELinux labels to build containers.
+</ParamField>
+
+<ParamField path="--oci-worker-rootless" type="bool" default="false">
+  Enable rootless mode for the OCI worker. Requires the daemon to be running inside a user namespace as the mapped root.
+</ParamField>
+
+<ParamField path="--oci-worker-no-process-sandbox" type="bool" default="false">
+  Use the host PID namespace and procfs instead of a process sandbox.
+
+  <Warning>
+    This allows build containers to kill and potentially ptrace arbitrary processes in the BuildKit host namespace. Enable only when BuildKit is running in a container as an unprivileged user.
+  </Warning>
+</ParamField>
+
+<ParamField path="--oci-worker-gc" type="bool" default="true">
+  Enable automatic garbage collection on the OCI worker.
+</ParamField>
+
+<ParamField path="--oci-worker-gc-keepstorage" type="string">
+  Storage amounts to retain during garbage collection. Format: `Reserved[,Free[,Maximum]]` in MB.
+</ParamField>
+
+<ParamField path="--oci-max-parallelism" type="int">
+  Maximum number of parallel build steps for the OCI worker. `0` means unlimited.
+</ParamField>
+
+### Containerd worker
+
+The containerd worker delegates container execution to a running containerd daemon.
+
+<ParamField path="--containerd-worker" type="string" default="auto">
+  Enable the containerd worker. Accepted values: `true`, `false`, `auto`. When `auto`, the worker is enabled only if the containerd socket is present and responsive.
+</ParamField>
+
+<ParamField path="--containerd-worker-addr" type="string" default="/run/containerd/containerd.sock">
+  Path to the containerd socket.
+</ParamField>
+
+<ParamField path="--containerd-worker-labels" type="string[]">
+  User-specific annotation labels for the containerd worker. Format: `com.example.key=value`.
+</ParamField>
+
+<ParamField path="--containerd-worker-net" type="string" default="auto">
+  Network mode for build containers. Accepted values: `auto`, `bridge`, `cni`, `host`.
+</ParamField>
+
+<ParamField path="--containerd-cni-config-path" type="string">
+  Path to the CNI configuration file for the containerd worker.
+</ParamField>
+
+<ParamField path="--containerd-cni-binary-dir" type="string">
+  Directory containing CNI plugin binaries for the containerd worker.
+</ParamField>
+
+<ParamField path="--containerd-cni-pool-size" type="int">
+  Size of the CNI network namespace pool for the containerd worker.
+</ParamField>
+
+<ParamField path="--containerd-worker-snapshotter" type="string" default="overlayfs">
+  Snapshotter name to use with containerd.
+</ParamField>
+
+<ParamField path="--containerd-worker-apparmor-profile" type="string">
+  Name of the AppArmor profile to apply to build containers.
+</ParamField>
+
+<ParamField path="--containerd-worker-selinux" type="bool" default="false">
+  Apply SELinux labels to build containers.
+</ParamField>
+
+<ParamField path="--containerd-worker-rootless" type="bool" default="false">
+  Enable rootless mode for the containerd worker.
+</ParamField>
+
+<ParamField path="--containerd-worker-gc" type="bool" default="true">
+  Enable automatic garbage collection on the containerd worker.
+</ParamField>
+
+<ParamField path="--containerd-worker-gc-keepstorage" type="string">
+  Storage amounts to retain during garbage collection. Format: `Reserved[,Free[,Maximum]]` in MB.
+</ParamField>
+
+<ParamField path="--containerd-max-parallelism" type="int">
+  Maximum number of parallel build steps for the containerd worker. `0` means unlimited.
+</ParamField>
+
+### OpenTelemetry
+
+<ParamField path="--otel-socket-path" type="string">
+  Unix socket path of the OTEL collector that receives build traces.
+</ParamField>
+
+### Container Device Interface (CDI)
+
+<ParamField path="--cdi-disabled" type="bool" default="false">
+  Disable Container Device Interface (CDI) support.
+</ParamField>
+
+<ParamField path="--cdi-spec-dir" type="string[]">
+  Directories to scan for CDI spec files. May be specified multiple times.
+</ParamField>
+
+---
+
+## Address configuration
+
+### Unix socket (rootful)
+
+The default socket path for rootful mode is `/run/buildkit/buildkitd.sock`. Clients connect with:
+
+```bash
+buildctl --addr unix:///run/buildkit/buildkitd.sock du
+```
+
+### Unix socket (rootless)
+
+In rootless mode the default socket is at `$XDG_RUNTIME_DIR/buildkit/buildkitd.sock`. Clients connect with:
+
+```bash
+buildctl --addr unix://$XDG_RUNTIME_DIR/buildkit/buildkitd.sock du
+```
+
+### TCP
+
+```bash
+buildkitd --addr tcp://0.0.0.0:2555 \
+           --tlscert /etc/buildkit/tls.crt \
+           --tlskey  /etc/buildkit/tls.key \
+           --tlscacert /etc/buildkit/tlsca.crt
+```
+
+Clients then connect with:
+
+```bash
+buildctl \
+  --addr tcp://myhost:2555 \
+  --tlsservername myhost \
+  --tlscacert /path/to/ca.crt \
+  --tlscert /path/to/client.crt \
+  --tlskey /path/to/client.key \
+  du
+```
+
+### Systemd socket activation
+
+buildkitd supports systemd socket activation. Pass the file descriptor using the `fd://` scheme:
+
+```bash
+# In the systemd unit file
+ListenStream=/run/buildkit/buildkitd.sock
+
+# buildkitd picks it up via
+buildkitd --addr fd://
+```
+
+---
+
+## Environment variables
+
+<ParamField path="BUILDKIT_HOST" type="string">
+  Default address used by `buildctl` to connect to the daemon. This variable is read by the client, not the daemon.
+
+  ```bash
+  export BUILDKIT_HOST=unix:///run/buildkit/buildkitd.sock
+  ```
+</ParamField>
+
+<ParamField path="BUILDKITD_DEBUGADDR" type="string">
+  Equivalent to `--debugaddr`. Sets the address for the pprof/debug HTTP server.
+</ParamField>

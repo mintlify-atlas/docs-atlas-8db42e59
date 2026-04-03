@@ -1,0 +1,279 @@
+---
+title: Windows
+description: Run BuildKit on Windows with experimental Windows container support, including setup instructions, CNI networking, and non-admin usage.
+---
+
+As of `v0.13`, BuildKit has experimental support for Windows containers (WCOW). Both `buildctl.exe` and `buildkitd.exe` binaries are released for testing purposes.
+
+<Warning>
+  Windows container support is experimental. Feedback is appreciated — [open an issue](https://github.com/moby/buildkit/issues/new) to help stabilize the product, especially `buildkitd.exe`.
+</Warning>
+
+<Note>
+  The `buildkitd` daemon is available on Windows. The `buildctl` client is available for Linux, macOS, and Windows. Only the `containerd` worker is currently supported on Windows.
+</Note>
+
+## Platform requirements
+
+| Requirement | Details |
+|---|---|
+| **Architecture** | `amd64`, `arm64` (binaries available; arm64 not officially tested) |
+| **Supported OS** | Windows Server 2019, Windows Server 2022, Windows 11 |
+| **Base images** | `ServerCore:ltsc2019`, `ServerCore:ltsc2022`, `NanoServer:ltsc2022` |
+| **Dependency** | `containerd` v1.7.7+ |
+
+See the [Windows Server compatibility map](https://learn.microsoft.com/en-us/virtualization/windowscontainers/deploy-containers/version-compatibility?tabs=windows-server-2019%2Cwindows-11#windows-server-host-os-compatibility) for host OS compatibility details.
+
+## Setup
+
+<Warning>
+  All setup steps require running as an administrator (elevated) in a PowerShell terminal.
+</Warning>
+
+<Steps>
+  <Step title="Enable Windows features">
+    Enable the `Containers` feature (and optionally `Microsoft-Hyper-V`):
+
+    ```powershell
+    Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V, Containers -All
+    ```
+
+    You will be prompted to restart. Do so before continuing.
+  </Step>
+
+  <Step title="Set up containerd">
+    Follow the [containerd setup instructions for Windows](https://github.com/containerd/containerd/blob/main/docs/getting-started.md#installing-containerd-on-windows). Only the `containerd` worker is supported on Windows.
+  </Step>
+
+  <Step title="Set up CNI networking">
+    See the [CNI / Networking Setup](#cni--networking-setup) section below. After completing CNI setup, start the `containerd` service if it is not already running.
+  </Step>
+
+  <Step title="Download and extract BuildKit binaries">
+    ```powershell
+    $url = "https://api.github.com/repos/moby/buildkit/releases/latest"
+    $version = (Invoke-RestMethod -Uri $url -UseBasicParsing).tag_name
+    $arch = "amd64" # arm64 binary available too
+    curl.exe -fSLO https://github.com/moby/buildkit/releases/download/$version/buildkit-$version.windows-$arch.tar.gz
+    # there could be another .\bin directory from containerd instructions; move it first
+    mv bin bin2
+    tar.exe xvf .\buildkit-$version.windows-$arch.tar.gz
+    ## x bin/
+    ## x bin/buildctl.exe
+    ## x bin/buildkitd.exe
+    ```
+  </Step>
+
+  <Step title="Install BuildKit binaries into PATH">
+    ```powershell
+    # Move binaries to an appropriate location
+    Copy-Item -Path ".\bin" -Destination "$Env:ProgramFiles\buildkit" -Recurse -Force
+    # Add to system PATH
+    $Path = [Environment]::GetEnvironmentVariable("PATH", "Machine") + `
+        [IO.Path]::PathSeparator + "$Env:ProgramFiles\buildkit"
+    [Environment]::SetEnvironmentVariable("Path", $Path, "Machine")
+    $Env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + `
+        [System.Environment]::GetEnvironmentVariable("Path","User")
+    ```
+  </Step>
+
+  <Step title="Start buildkitd">
+    Start the daemon with CNI configuration (CNI paths are now the default):
+
+    ```powershell
+    buildkitd `
+        --containerd-cni-config-path="C:\Program Files\containerd\cni\conf\0-containerd-nat.conf" `
+        --containerd-cni-binary-dir="C:\Program Files\containerd\cni\bin"
+    ```
+
+    You should see output similar to:
+
+    ```
+    time="2024-02-26T10:42:16+03:00" level=info msg="found worker \"zcy8j5dyjn3gztjv6gv9kn037\", labels=map[...org.mobyproject.buildkit.worker.executor:containerd org.mobyproject.buildkit.worker.snapshotter:windows], platforms=[windows/amd64]"
+    time="2024-02-26T10:42:16+03:00" level=info msg="found 1 workers, default=\"zcy8j5dyjn3gztjv6gv9kn037\""
+    time="2024-02-26T10:42:16+03:00" level=info msg="running server on //./pipe/buildkitd"
+    ```
+  </Step>
+
+  <Step title="Verify the setup">
+    In another elevated terminal:
+
+    ```powershell
+    buildctl debug info
+    ```
+
+    Expected output:
+
+    ```
+    BuildKit: github.com/moby/buildkit v0.0.0+unknown
+    ```
+  </Step>
+</Steps>
+
+## Running as a Windows Service
+
+You can register `buildkitd` as a Windows Service for automatic startup:
+
+```powershell
+buildkitd `
+    --register-service `
+    --service-name buildkitd `
+    --containerd-cni-config-path="C:\Program Files\containerd\cni\conf\0-containerd-nat.conf" `
+    --containerd-cni-binary-dir="C:\Program Files\containerd\cni\bin" `
+    --debug `
+    --log-file="C:\Windows\Temp\buildkitd.log"
+```
+
+Make the service depend on `containerd` (the space after `=` is required):
+
+```powershell
+sc.exe config buildkitd depend= containerd
+```
+
+Set the service to start automatically:
+
+```powershell
+Set-Service -StartupType Automatic buildkitd
+```
+
+## Example build
+
+Once the daemon is running, build a Windows container image:
+
+<Steps>
+  <Step title="Create a sample Dockerfile">
+    ```powershell
+    mkdir sample_dockerfile
+    cd sample_dockerfile
+
+    Set-Content Dockerfile @"
+    FROM mcr.microsoft.com/windows/nanoserver:ltsc2022
+    USER ContainerAdministrator
+    COPY hello.txt C:/
+    RUN echo "Goodbye!" >> hello.txt
+    CMD ["cmd", "/C", "type C:\\hello.txt"]
+    "@
+
+    Set-Content hello.txt @"
+    Hello from buildkit!
+    This message shows that your installation appears to be working correctly.
+    "@
+    ```
+
+    <Note>
+      Writing directly to `C:\` requires `ContainerAdministrator`. The default user for the `nanoserver` image is `ContainerUser`. See [issue #4731](https://github.com/moby/buildkit/issues/4731) for details.
+    </Note>
+  </Step>
+
+  <Step title="Build and push the image">
+    ```powershell
+    buildctl build `
+    --frontend=dockerfile.v0 `
+    --local context=. `
+    --local dockerfile=. `
+    --output type=image,name=docker.io/<your_username>/hello-buildkit,push=true
+    ```
+  </Step>
+</Steps>
+
+## Running buildctl from a non-admin terminal
+
+By default, `buildctl` must be run from an elevated terminal. Running it in a non-admin terminal produces:
+
+```
+connection error: desc = "transport: Error while dialing: open \\.\pipe\buildkitd: Access is denied."
+```
+
+To allow non-admin access, grant access to a Windows group:
+
+```powershell
+# Create a group and add the user (run in admin terminal)
+net localgroup buildkit-users <username> /add
+```
+
+<Note>
+  You must log out and log back in for group membership changes to take effect.
+</Note>
+
+Start `buildkitd` with the `--group` flag (comma-separate multiple groups):
+
+```powershell
+buildkitd --group="USERBOX-1\buildkit-users"
+```
+
+Find the group names your current user belongs to:
+
+```cmd
+whoami /groups
+```
+
+## CNI / Networking setup
+
+Without CNI, build containers cannot access the internet (e.g. to download packages). The setup below uses the `nat` network that comes with the `Containers` and `Hyper-V` features.
+
+```powershell
+# Download CNI plugins
+$cniPluginVersion = "0.3.1"
+$cniBinDir = "$env:ProgramFiles\containerd\cni\bin"
+mkdir $cniBinDir -Force
+curl.exe -fSLO https://github.com/microsoft/windows-container-networking/releases/download/v$cniPluginVersion/windows-container-networking-cni-amd64-v$cniPluginVersion.zip
+tar xvf windows-container-networking-cni-amd64-v$cniPluginVersion.zip -C $cniBinDir
+
+# NOTE: depending on your host setup, the IPs may change after restart.
+# Re-run from this point (without re-downloading binaries) after a restart.
+
+$cniVersion = "1.0.0"
+$cniConfPath = "$env:ProgramFiles\containerd\cni\conf\0-containerd-nat.conf"
+
+$networkName = 'nat'
+# Get-HnsNetwork is available after enabling the 'Hyper-V Host Compute Service' feature
+$natInfo = Get-HnsNetwork -ErrorAction Ignore | Where-Object { $_.Name -eq $networkName }
+if ($null -eq $natInfo) {
+    throw "NAT network not found, check if you enabled containers, Hyper-V features and restarted the machine"
+}
+$gateway = $natInfo.Subnets[0].GatewayAddress
+$subnet = $natInfo.Subnets[0].AddressPrefix
+
+$natConfig = @"
+{
+    "cniVersion": "$cniVersion",
+    "name": "$networkName",
+    "type": "nat",
+    "master": "Ethernet",
+    "ipam": {
+        "subnet": "$subnet",
+        "routes": [
+            {
+                "gateway": "$gateway"
+            }
+        ]
+    },
+    "capabilities": {
+        "portMappings": true,
+        "dns": true
+    }
+}
+"@
+Set-Content -Path $cniConfPath -Value $natConfig
+```
+
+<Accordion title="Windows Server 2019: creating a NAT network from scratch">
+  WS2019 may not have a default NAT network. Create one using the HNS module:
+
+  ```powershell
+  # Download the HNS module
+  curl.exe -fSLO https://raw.githubusercontent.com/microsoft/SDN/master/Kubernetes/windows/hns.psm1
+  Import-Module -Force ./hns.psm1
+
+  $adapter = Get-NetAdapter | where { $_.InterfaceDescription -eq 'Microsoft Hyper-V Network Adapter' }
+  New-HnsNetwork -Type NAT -Name nat -AdapterName $adapter.Name
+  ```
+</Accordion>
+
+After CNI setup, test connectivity with:
+
+```powershell
+$YY = 22
+ctr i pull mcr.microsoft.com/windows/nanoserver:ltsc20$YY
+ctr run --rm --cni mcr.microsoft.com/windows/nanoserver:ltsc20$YY cni-test cmd /C curl -I example.com
+```

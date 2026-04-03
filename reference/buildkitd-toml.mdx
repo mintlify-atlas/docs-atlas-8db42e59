@@ -1,0 +1,747 @@
+---
+title: buildkitd.toml
+description: Complete reference for the buildkitd TOML configuration file.
+---
+
+`buildkitd.toml` is the TOML configuration file for the BuildKit daemon. It controls daemon-wide settings, worker behavior, garbage collection policies, registry mirrors, and more.
+
+## File location
+
+| Mode | Default path |
+|------|-------------|
+| Rootful | `/etc/buildkit/buildkitd.toml` |
+| Rootless | `~/.config/buildkit/buildkitd.toml` |
+
+Pass a custom path with `buildkitd --config /path/to/buildkitd.toml`.
+
+---
+
+## Global settings
+
+```toml
+debug = true
+trace = true
+root = "/var/lib/buildkit"
+insecure-entitlements = [ "network.host", "security.insecure", "device" ]
+provenanceEnvDir = "/etc/buildkit/provenance.d"
+```
+
+<ParamField path="debug" type="bool" default="false">
+  Enable additional debug logging.
+</ParamField>
+
+<ParamField path="trace" type="bool" default="false">
+  Enable trace-level logging. Very verbose; may affect performance.
+</ParamField>
+
+<ParamField path="root" type="string" default="/var/lib/buildkit">
+  Directory where all BuildKit state (cache, snapshots, metadata) is stored.
+</ParamField>
+
+<ParamField path="insecure-entitlements" type="string[]" default="[]">
+  List of insecure entitlements to allow globally. Accepted values: `network.host`, `security.insecure`, `device`.
+
+  ```toml
+  insecure-entitlements = [ "network.host", "security.insecure" ]
+  ```
+</ParamField>
+
+<ParamField path="provenanceEnvDir" type="string">
+  Directory from which extra environment configuration is loaded and added to the provenance of builds. Values appear under:
+  - SLSA v0.2: `invocation.environment.*`
+  - SLSA v1: `buildDefinition.internalParameters.*`
+</ParamField>
+
+---
+
+## `[log]`
+
+```toml
+[log]
+  format = "text"
+```
+
+<ParamField path="log.format" type="string" default="text">
+  Log output format. Accepted values: `text`, `json`.
+</ParamField>
+
+---
+
+## `[dns]`
+
+Configures the DNS resolver used inside build containers.
+
+```toml
+[dns]
+  nameservers = ["1.1.1.1", "8.8.8.8"]
+  options = ["edns0"]
+  searchDomains = ["example.com"]
+```
+
+<ParamField path="dns.nameservers" type="string[]">
+  List of DNS nameserver IP addresses injected into build containers.
+</ParamField>
+
+<ParamField path="dns.options" type="string[]">
+  DNS resolver options, appended to `resolv.conf`.
+</ParamField>
+
+<ParamField path="dns.searchDomains" type="string[]">
+  DNS search domains appended to `resolv.conf` inside build containers.
+</ParamField>
+
+---
+
+## `[grpc]`
+
+Configures the gRPC server that clients connect to.
+
+```toml
+[grpc]
+  address = [ "tcp://0.0.0.0:1234" ]
+  debugAddress = "0.0.0.0:6060"
+  uid = 0
+  gid = 0
+  [grpc.tls]
+    cert = "/etc/buildkit/tls.crt"
+    key  = "/etc/buildkit/tls.key"
+    ca   = "/etc/buildkit/tlsca.crt"
+```
+
+<ParamField path="grpc.address" type="string[]" default='["unix:///run/buildkit/buildkitd.sock"]'>
+  List of listening addresses. Supported schemes: `unix://`, `tcp://`, `fd://`.
+</ParamField>
+
+<ParamField path="grpc.debugAddress" type="string">
+  Address for the Go pprof HTTP server used for profiling and live debugging, e.g. `0.0.0.0:6060`.
+</ParamField>
+
+<ParamField path="grpc.uid" type="int">
+  UID that owns the Unix socket. Defaults to the UID of the buildkitd process.
+</ParamField>
+
+<ParamField path="grpc.gid" type="int">
+  GID that owns the Unix socket. Defaults to the GID of the buildkitd process.
+</ParamField>
+
+### `[grpc.tls]`
+
+<ParamField path="grpc.tls.cert" type="string">
+  Path to the TLS server certificate.
+</ParamField>
+
+<ParamField path="grpc.tls.key" type="string">
+  Path to the TLS server private key.
+</ParamField>
+
+<ParamField path="grpc.tls.ca" type="string">
+  Path to the CA certificate used to verify client certificates. When set, mutual TLS is enforced.
+</ParamField>
+
+---
+
+## `[otel]`
+
+```toml
+[otel]
+  socketPath = "/run/buildkit/otel-grpc.sock"
+```
+
+<ParamField path="otel.socketPath" type="string">
+  Unix socket path of the OpenTelemetry collector that receives trace spans from buildkitd.
+</ParamField>
+
+---
+
+## `[cdi]`
+
+Configures Container Device Interface (CDI) support.
+
+```toml
+[cdi]
+  disabled = true
+  specDirs = ["/etc/cdi", "/var/run/cdi", "/etc/buildkit/cdi"]
+```
+
+<ParamField path="cdi.disabled" type="bool" default="false">
+  Disable CDI support entirely.
+</ParamField>
+
+<ParamField path="cdi.specDirs" type="string[]" default='["/etc/cdi", "/var/run/cdi"]'>
+  Directories scanned for CDI spec files. See the [CDI specification](https://github.com/cncf-tags/container-device-interface/blob/main/SPEC.md) for format details.
+</ParamField>
+
+---
+
+## `[history]`
+
+Controls the build history API that stores information about completed builds.
+
+```toml
+[history]
+  maxAge     = 172800
+  maxEntries = 50
+```
+
+<ParamField path="history.maxAge" type="int">
+  Maximum age of history entries to keep, in seconds. Entries older than this are eligible for deletion. Default: `172800` (48 hours).
+</ParamField>
+
+<ParamField path="history.maxEntries" type="int">
+  Maximum number of history entries to retain. Oldest entries are removed first when this limit is exceeded. Default: `50`.
+</ParamField>
+
+---
+
+## `[worker.oci]`
+
+Configures the OCI worker, which runs containers using `runc` or a compatible runtime without a separate container daemon.
+
+```toml
+[worker.oci]
+  enabled           = true
+  platforms         = [ "linux/amd64", "linux/arm64" ]
+  snapshotter       = "auto"
+  rootless          = false
+  noProcessSandbox  = false
+  gc                = true
+  reservedSpace     = "30%"
+  maxUsedSpace      = "60%"
+  minFreeSpace      = "20GB"
+  binary            = ""
+  apparmor-profile  = ""
+  max-parallelism   = 4
+  cniPoolSize       = 16
+```
+
+<ParamField path="worker.oci.enabled" type="bool" default="auto">
+  Enable the OCI worker. When unset, the worker is enabled automatically if `runc` or `buildkit-runc` is found.
+</ParamField>
+
+<ParamField path="worker.oci.platforms" type="string[]">
+  Platforms supported by this worker. Detected automatically when not set.
+
+  ```toml
+  platforms = [ "linux/amd64", "linux/arm64" ]
+  ```
+</ParamField>
+
+<ParamField path="worker.oci.snapshotter" type="string" default="auto">
+  Snapshotter to use. Accepted values: `auto`, `overlayfs`, `native`, `fuse-overlayfs`, `stargz`. When `auto`, the best available snapshotter is selected.
+</ParamField>
+
+<ParamField path="worker.oci.rootless" type="bool" default="false">
+  Enable rootless mode. See the BuildKit rootless documentation for setup instructions.
+</ParamField>
+
+<ParamField path="worker.oci.noProcessSandbox" type="bool" default="false">
+  Run subprocesses in the main PID namespace rather than a sandboxed namespace. Useful when running rootless BuildKit inside a container.
+
+  <Warning>
+    `noProcessSandbox` allows build containers to kill (and potentially ptrace) arbitrary processes in the host namespace. Only enable this when BuildKit runs inside a container as an unprivileged user.
+  </Warning>
+</ParamField>
+
+<ParamField path="worker.oci.gc" type="bool" default="true">
+  Enable automatic garbage collection.
+</ParamField>
+
+<ParamField path="worker.oci.reservedSpace" type="string | int">
+  Minimum disk space guaranteed to be retained by this worker. Usage below this threshold is never reclaimed. Accepts bytes (e.g. `512000000`), a size string (e.g. `"512MB"`), or a percentage of total disk space (e.g. `"10%"`).
+</ParamField>
+
+<ParamField path="worker.oci.maxUsedSpace" type="string | int">
+  Maximum disk space this worker may use. Usage above this threshold is reclaimed during garbage collection.
+</ParamField>
+
+<ParamField path="worker.oci.minFreeSpace" type="string | int">
+  Target amount of free disk space the garbage collector will attempt to maintain. Never brought below `reservedSpace`.
+</ParamField>
+
+<ParamField path="worker.oci.binary" type="string">
+  Name or path of the OCI runtime binary (e.g. `"crun"`). Defaults to `buildkit-runc` or `runc`.
+</ParamField>
+
+<ParamField path="worker.oci.apparmor-profile" type="string">
+  Name of the AppArmor profile to apply to build containers. The profile must be loaded before buildkitd starts.
+</ParamField>
+
+<ParamField path="worker.oci.max-parallelism" type="int" default="0">
+  Maximum number of parallel build steps. `0` or omitting this field means unlimited.
+</ParamField>
+
+<ParamField path="worker.oci.cniPoolSize" type="int" default="16">
+  Size of the reusable CNI network namespace pool. Amortizes the cost of allocating and releasing namespaces.
+</ParamField>
+
+### `[worker.oci.labels]`
+
+Arbitrary key-value labels attached to the worker and reported by `buildctl debug workers`.
+
+```toml
+[worker.oci.labels]
+  "com.example.owner" = "platform-team"
+  "foo" = "bar"
+```
+
+### `[[worker.oci.gcpolicy]]`
+
+Repeatable section (array of tables) that defines fine-grained garbage collection policies. Policies are evaluated in order; the first matching policy applies.
+
+```toml
+[[worker.oci.gcpolicy]]
+  reservedSpace = "512MB"
+  maxUsedSpace  = "1GB"
+  minFreeSpace  = "10GB"
+  keepDuration  = "48h"
+  filters       = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout" ]
+
+[[worker.oci.gcpolicy]]
+  all           = true
+  reservedSpace = 1024000000
+```
+
+<ParamField path="worker.oci.gcpolicy[].reservedSpace" type="string | int">
+  Minimum space guaranteed to be retained by this policy rule.
+</ParamField>
+
+<ParamField path="worker.oci.gcpolicy[].maxUsedSpace" type="string | int">
+  Maximum space this policy rule permits. Usage above this threshold is reclaimed.
+</ParamField>
+
+<ParamField path="worker.oci.gcpolicy[].minFreeSpace" type="string | int">
+  Target free space this policy rule tries to maintain.
+</ParamField>
+
+<ParamField path="worker.oci.gcpolicy[].keepDuration" type="int | string">
+  Minimum age of entries to keep. Accepts seconds as an integer (e.g. `172800`) or a duration string (e.g. `"48h"`).
+</ParamField>
+
+<ParamField path="worker.oci.gcpolicy[].filters" type="string[]">
+  containerd-style filter expressions that select which cache entries this policy applies to.
+
+  Common filter values:
+  - `type==source.local`
+  - `type==exec.cachemount`
+  - `type==source.git.checkout`
+</ParamField>
+
+<ParamField path="worker.oci.gcpolicy[].all" type="bool" default="false">
+  When `true`, this policy applies to all cache entries, including internal and frontend references.
+</ParamField>
+
+---
+
+## `[worker.containerd]`
+
+Configures the containerd worker, which delegates container execution to a running containerd daemon.
+
+```toml
+[worker.containerd]
+  address              = "/run/containerd/containerd.sock"
+  enabled              = true
+  platforms            = [ "linux/amd64", "linux/arm64" ]
+  namespace            = "buildkit"
+  gc                   = true
+  reservedSpace        = "30%"
+  maxUsedSpace         = "60%"
+  minFreeSpace         = "20GB"
+  max-parallelism      = 4
+  cniPoolSize          = 16
+  defaultCgroupParent  = "buildkit"
+```
+
+<ParamField path="worker.containerd.address" type="string" default="/run/containerd/containerd.sock">
+  Path to the containerd Unix socket. Accepts `tcp://` URLs as well.
+</ParamField>
+
+<ParamField path="worker.containerd.enabled" type="bool" default="auto">
+  Enable the containerd worker. When unset, enabled automatically if the containerd socket is present and responsive.
+</ParamField>
+
+<ParamField path="worker.containerd.platforms" type="string[]">
+  Platforms supported by this worker. Detected automatically when not set.
+</ParamField>
+
+<ParamField path="worker.containerd.namespace" type="string" default="buildkit">
+  containerd namespace used for all BuildKit objects.
+</ParamField>
+
+<ParamField path="worker.containerd.gc" type="bool" default="true">
+  Enable automatic garbage collection.
+</ParamField>
+
+<ParamField path="worker.containerd.reservedSpace" type="string | int">
+  Minimum disk space guaranteed to be retained by this worker.
+</ParamField>
+
+<ParamField path="worker.containerd.maxUsedSpace" type="string | int">
+  Maximum disk space this worker may use.
+</ParamField>
+
+<ParamField path="worker.containerd.minFreeSpace" type="string | int">
+  Target free disk space the garbage collector attempts to maintain.
+</ParamField>
+
+<ParamField path="worker.containerd.max-parallelism" type="int" default="0">
+  Maximum parallel build steps. `0` means unlimited.
+</ParamField>
+
+<ParamField path="worker.containerd.cniPoolSize" type="int" default="16">
+  Size of the reusable CNI network namespace pool.
+</ParamField>
+
+<ParamField path="worker.containerd.defaultCgroupParent" type="string" default="buildkit">
+  Parent cgroup for all build containers.
+</ParamField>
+
+### `[worker.containerd.labels]`
+
+Arbitrary key-value labels attached to the containerd worker.
+
+```toml
+[worker.containerd.labels]
+  "foo" = "bar"
+```
+
+### `[worker.containerd.runtime]`
+
+Configure the containerd runtime shim used to launch containers.
+
+```toml
+[worker.containerd.runtime]
+  name    = "io.containerd.runc.v2"
+  path    = "/path/to/containerd/runc/shim"
+  options = { BinaryName = "runc" }
+```
+
+<ParamField path="worker.containerd.runtime.name" type="string" default="io.containerd.runc.v2">
+  Runtime plugin identifier.
+</ParamField>
+
+<ParamField path="worker.containerd.runtime.path" type="string">
+  Explicit path to the runtime shim binary. When empty, the runtime is resolved via containerd.
+</ParamField>
+
+<ParamField path="worker.containerd.runtime.options" type="table">
+  Runtime-specific options passed to the shim.
+</ParamField>
+
+### `[[worker.containerd.gcpolicy]]`
+
+Same structure as `[[worker.oci.gcpolicy]]`.
+
+```toml
+[[worker.containerd.gcpolicy]]
+  reservedSpace = 512000000
+  keepDuration  = 172800
+  filters       = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout" ]
+
+[[worker.containerd.gcpolicy]]
+  all           = true
+  reservedSpace = 1024000000
+```
+
+<ParamField path="worker.containerd.gcpolicy[].reservedSpace" type="string | int">
+  Minimum space guaranteed to be retained by this policy rule.
+</ParamField>
+
+<ParamField path="worker.containerd.gcpolicy[].maxUsedSpace" type="string | int">
+  Maximum space this policy rule permits.
+</ParamField>
+
+<ParamField path="worker.containerd.gcpolicy[].minFreeSpace" type="string | int">
+  Target free space this policy rule tries to maintain.
+</ParamField>
+
+<ParamField path="worker.containerd.gcpolicy[].keepDuration" type="int | string">
+  Minimum age of entries to keep, in seconds or as a duration string.
+</ParamField>
+
+<ParamField path="worker.containerd.gcpolicy[].filters" type="string[]">
+  Filter expressions that select which cache entries this policy applies to.
+</ParamField>
+
+<ParamField path="worker.containerd.gcpolicy[].all" type="bool" default="false">
+  Apply this policy to all cache entries including internal references.
+</ParamField>
+
+---
+
+## `[registry."<name>"]`
+
+Configure a Docker registry used for cache import/export or image output. The `<name>` is the registry hostname.
+
+```toml
+[registry."docker.io"]
+  mirrors  = ["yourmirror.local:5000", "core.harbor.domain/proxy.docker.io"]
+  http     = true
+  insecure = true
+  ca       = ["/etc/config/myca.pem"]
+  [[registry."docker.io".keypair]]
+    key  = "/etc/config/key.pem"
+    cert = "/etc/config/cert.pem"
+
+[registry."yourmirror.local:5000"]
+  http = true
+```
+
+<ParamField path='registry."<name>".mirrors' type="string[]">
+  List of mirror registries for this registry. Mirrors are tried in order before falling back to the origin registry.
+</ParamField>
+
+<ParamField path='registry."<name>".http' type="bool" default="false">
+  Use plain HTTP (not HTTPS) to connect to this registry or its mirrors.
+</ParamField>
+
+<ParamField path='registry."<name>".insecure' type="bool" default="false">
+  Skip TLS certificate verification for this registry. Do not combine with `http = true`.
+</ParamField>
+
+<ParamField path='registry."<name>".ca' type="string[]">
+  Paths to CA certificate files used to verify the registry's TLS certificate. Also used when fetching tokens from a token provider.
+</ParamField>
+
+<ParamField path='registry."<name>".keypair' type="array">
+  Array of client key/certificate pairs used for client certificate authentication against this registry.
+
+  ```toml
+  [[registry."myregistry.example.com".keypair]]
+    key  = "/etc/config/key.pem"
+    cert = "/etc/config/cert.pem"
+  ```
+
+  <ParamField path="keypair[].key" type="string">
+    Path to the client private key.
+  </ParamField>
+
+  <ParamField path="keypair[].cert" type="string">
+    Path to the client certificate.
+  </ParamField>
+</ParamField>
+
+---
+
+## `[frontend."<name>"]`
+
+Control which frontends buildkitd exposes.
+
+```toml
+[frontend."dockerfile.v0"]
+  enabled = true
+
+[frontend."gateway.v0"]
+  enabled              = true
+  allowedRepositories  = []
+```
+
+<ParamField path='frontend."<name>".enabled' type="bool" default="true">
+  Enable or disable this frontend.
+</ParamField>
+
+<ParamField path='frontend."gateway.v0".allowedRepositories' type="string[]" default="[]">
+  When non-empty, only images from the listed repositories may be used as a gateway source. Only the repository name (without tag) is compared.
+
+  ```toml
+  allowedRepositories = [
+    "docker-registry.wikimedia.org/repos/releng/blubber/buildkit"
+  ]
+  ```
+</ParamField>
+
+---
+
+## `[system]`
+
+```toml
+[system]
+  platformsCacheMaxAge = "1h"
+```
+
+<ParamField path="system.platformsCacheMaxAge" type="string" default="1h">
+  How often buildkitd rescans for changes in the supported emulated platforms. Accepts a Go duration string.
+</ParamField>
+
+---
+
+## `[ghacache.sign]` and `[ghacache.verify]`
+
+Optional signed cache configuration for the GitHub Actions cache backend.
+
+```toml
+[ghacache.sign]
+  cmd = ""
+
+[ghacache.verify]
+  required = false
+
+[ghacache.verify.policy]
+  timestampThreshold      = 1
+  tlogThreshold           = 1
+  certificateIssuer       = ""
+  subjectAlternativeName  = ""
+  buildSignerURI          = ""
+```
+
+<ParamField path="ghacache.sign.cmd" type="string">
+  Command that signs the payload from stdin and outputs the signature to stdout. Typically a `cosign` invocation.
+</ParamField>
+
+<ParamField path="ghacache.verify.required" type="bool" default="false">
+  When `true`, cache entries without a valid signature are rejected.
+</ParamField>
+
+<ParamField path="ghacache.verify.policy.timestampThreshold" type="int" default="1">
+  Minimum number of trusted timestamps required to accept a signature.
+</ParamField>
+
+<ParamField path="ghacache.verify.policy.tlogThreshold" type="int" default="1">
+  Minimum number of transparency log entries required.
+</ParamField>
+
+<ParamField path="ghacache.verify.policy.certificateIssuer" type="string">
+  Expected certificate issuer. Simple wildcards (`*`) are supported.
+</ParamField>
+
+<ParamField path="ghacache.verify.policy.subjectAlternativeName" type="string">
+  Expected certificate subject alternative name. Simple wildcards (`*`) are supported.
+</ParamField>
+
+<ParamField path="ghacache.verify.policy.buildSignerURI" type="string">
+  Expected build signer URI embedded in the certificate.
+</ParamField>
+
+---
+
+## Complete example
+
+```toml
+debug = true
+trace = true
+root = "/var/lib/buildkit"
+insecure-entitlements = [ "network.host", "security.insecure", "device" ]
+provenanceEnvDir = "/etc/buildkit/provenance.d"
+
+[log]
+  format = "text"
+
+[dns]
+  nameservers    = ["1.1.1.1", "8.8.8.8"]
+  options        = ["edns0"]
+  searchDomains  = ["example.com"]
+
+[grpc]
+  address      = [ "tcp://0.0.0.0:1234" ]
+  debugAddress = "0.0.0.0:6060"
+  uid = 0
+  gid = 0
+  [grpc.tls]
+    cert = "/etc/buildkit/tls.crt"
+    key  = "/etc/buildkit/tls.key"
+    ca   = "/etc/buildkit/tlsca.crt"
+
+[otel]
+  socketPath = "/run/buildkit/otel-grpc.sock"
+
+[cdi]
+  disabled = false
+  specDirs = ["/etc/cdi", "/var/run/cdi"]
+
+[history]
+  maxAge     = 172800
+  maxEntries = 50
+
+[worker.oci]
+  enabled          = true
+  platforms        = [ "linux/amd64", "linux/arm64" ]
+  snapshotter      = "auto"
+  rootless         = false
+  noProcessSandbox = false
+  gc               = true
+  reservedSpace    = "30%"
+  maxUsedSpace     = "60%"
+  minFreeSpace     = "20GB"
+  binary           = ""
+  apparmor-profile = ""
+  max-parallelism  = 4
+  cniPoolSize      = 16
+
+  [worker.oci.labels]
+    "foo" = "bar"
+
+  [[worker.oci.gcpolicy]]
+    reservedSpace = "512MB"
+    maxUsedSpace  = "1GB"
+    minFreeSpace  = "10GB"
+    keepDuration  = "48h"
+    filters       = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout" ]
+
+  [[worker.oci.gcpolicy]]
+    all           = true
+    reservedSpace = 1024000000
+
+[worker.containerd]
+  address             = "/run/containerd/containerd.sock"
+  enabled             = true
+  platforms           = [ "linux/amd64", "linux/arm64" ]
+  namespace           = "buildkit"
+  gc                  = true
+  reservedSpace       = "30%"
+  maxUsedSpace        = "60%"
+  minFreeSpace        = "20GB"
+  max-parallelism     = 4
+  cniPoolSize         = 16
+  defaultCgroupParent = "buildkit"
+
+  [worker.containerd.labels]
+    "foo" = "bar"
+
+  [worker.containerd.runtime]
+    name    = "io.containerd.runc.v2"
+    path    = "/path/to/containerd/runc/shim"
+    options = { BinaryName = "runc" }
+
+  [[worker.containerd.gcpolicy]]
+    reservedSpace = 512000000
+    keepDuration  = 172800
+    filters       = [ "type==source.local", "type==exec.cachemount", "type==source.git.checkout" ]
+
+  [[worker.containerd.gcpolicy]]
+    all           = true
+    reservedSpace = 1024000000
+
+[registry."docker.io"]
+  mirrors  = ["yourmirror.local:5000", "core.harbor.domain/proxy.docker.io"]
+  http     = true
+  insecure = true
+  ca       = ["/etc/config/myca.pem"]
+  [[registry."docker.io".keypair]]
+    key  = "/etc/config/key.pem"
+    cert = "/etc/config/cert.pem"
+
+[registry."yourmirror.local:5000"]
+  http = true
+
+[frontend."dockerfile.v0"]
+  enabled = true
+
+[frontend."gateway.v0"]
+  enabled             = true
+  allowedRepositories = []
+
+[system]
+  platformsCacheMaxAge = "1h"
+
+[ghacache.sign]
+  cmd = ""
+
+[ghacache.verify]
+  required = false
+
+[ghacache.verify.policy]
+  timestampThreshold     = 1
+  tlogThreshold          = 1
+  certificateIssuer      = ""
+  subjectAlternativeName = ""
+  buildSignerURI         = ""
+```
